@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JanitorAI Rewrite Assistant
 // @namespace    https://github.com/disreconnected/janitor_rewrite_assistant
-// @version      0.6.0
+// @version      0.6.1
 // @description  Highlight text in a bot's message, ask a local LLM to rewrite it via an OpenAI-compatible endpoint, copy the result or apply it back into the message via Edit→Save. Includes custom prompts, editable profiles, and resizable Selection/Result panes.
 // @author       disreconnected
 // @homepageURL  https://github.com/disreconnected/janitor_rewrite_assistant
@@ -20,6 +20,14 @@
 // ==/UserScript==
 
 /*
+ * v0.6.1 — Review fixes: real waitForElement timeout; rewrite generation
+ *          guard so stale in-flight results cannot bind to a new
+ *          selection; clear applyEditBtn on selection change; scope
+ *          Apply textarea/Save waits to newly mounted nodes (prefer
+ *          bound message); fix composer exclusion (Enter to send +
+ *          chatInputContainer); splice helpers inlined (canonical copy in src/lib/splice.js for tests);
+ *          guarded React textarea setter.
+ *
  * v0.6.0 — Phase 2: Custom Prompt modal (Run / Refine / Past Prompts /
  *          Save as profile) and New/Edit Style profile editor. Selection
  *          preview is a readonly vertically-resizable textarea with its
@@ -200,11 +208,10 @@
   const SELECTORS = Object.freeze({
     editButton: 'button[title="Edit Message"], button[aria-label="Edit"]',
     autoResizeTextarea: 'textarea[class*="_autoResizeTextarea"]',
-    // The user-textarea selector is intentionally broad: JanitorAI uses
-    // both a placeholder-pattern input AND a styled-16px input across
-    // pages; either flavour is what we want to explicitly rule out as
-    // being the "edit textarea we just opened."
-    userTextarea: 'textarea[placeholder^="Type a message"]',
+    // Composer / non-message textareas to exclude from rewrite selection.
+    // Live JanitorAI uses "Enter to send…"; older "Type a message" kept
+    // for backwards compatibility.
+    userTextarea: 'textarea[placeholder^="Type a message"], textarea[placeholder*="Enter to send"]',
     cancelButton: 'button[aria-label="Cancel"]',
     confirmButton: 'button[aria-label="Confirm"], button[aria-label="Save"], button[aria-label*="Confirm"], button[aria-label*="Save"]',
     messageControls: '[class*="messageControls"], [class*="_messageControls_"]',
@@ -216,6 +223,236 @@
     chatComposer: '[class*="chatInputContainer"]',
     chatComposerTextarea: 'textarea[placeholder*="Enter to send"]',
   });
+
+  // Splice helpers — keep identical to src/lib/splice.js (Node tests import that file).
+  // Inlined so a single-file Tampermonkey paste works with no @require.
+  // --- splice-helpers:start ---
+  function createSpliceApi() {
+    const findUniqueSubstring = (haystack, needle) => {
+      const matches = [];
+      let i = 0;
+      while (i <= haystack.length - needle.length) {
+        const j = haystack.indexOf(needle, i);
+        if (j === -1) break;
+        matches.push(j);
+        i = j + needle.length;
+      }
+      if (matches.length === 0) return { ok: false, err: 'not_found' };
+      if (matches.length > 1) return { ok: false, err: 'ambiguous', count: matches.length };
+      return { ok: true, start: matches[0], end: matches[0] + needle.length };
+    };
+  
+    // Strip common RP markdown markers from `raw` while recording, for each
+    // emitted rendered character, the raw index it came from. Markers handled:
+    // **bold**, __bold__, ~~strike~~, *italic*, _italic_, `code`.
+    // Doubled markers are tried before singles so `**` isn't eaten as two `*`.
+    // Unmatched openers are emitted as literal characters (same as most
+    // markdown renderers when a closer is missing).
+    const buildRenderedMap = (raw) => {
+      const map = [];
+      let rendered = '';
+      let i = 0;
+      const pairs = [
+        ['**', '**'],
+        ['__', '__'],
+        ['~~', '~~'],
+        ['*', '*'],
+        ['_', '_'],
+        ['`', '`'],
+      ];
+  
+      const findCloser = (opener, closer, from) => {
+        let j = from;
+        while (j < raw.length) {
+          if (closer.length === 2) {
+            if (raw[j] === closer[0] && raw[j + 1] === closer[1]) return j;
+          } else if (raw[j] === closer[0]) {
+            // Don't treat the first half of a doubled marker as a single closer
+            // when a double form exists (e.g. '*' inside '**').
+            if (closer === '*' && raw[j + 1] === '*') { j += 2; continue; }
+            if (closer === '_' && raw[j + 1] === '_') { j += 2; continue; }
+            return j;
+          }
+          j++;
+        }
+        return -1;
+      };
+  
+      while (i < raw.length) {
+        let matched = false;
+        for (let p = 0; p < pairs.length; p++) {
+          const opener = pairs[p][0];
+          const closer = pairs[p][1];
+          if (raw.startsWith(opener, i)) {
+            const contentStart = i + opener.length;
+            const closerAt = findCloser(opener, closer, contentStart);
+            if (closerAt !== -1 && closerAt > contentStart) {
+              // Emit content only; skip opener and closer in the rendered view.
+              for (let k = contentStart; k < closerAt; k++) {
+                map.push(k);
+                rendered += raw[k];
+              }
+              i = closerAt + closer.length;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (matched) continue;
+        map.push(i);
+        rendered += raw[i];
+        i++;
+      }
+      return { rendered, map };
+    };
+  
+    const findViaRenderedMap = (source, search) => {
+      const { rendered, map } = buildRenderedMap(source);
+      const hit = findUniqueSubstring(rendered, search);
+      if (!hit.ok) return hit;
+      // map[i] = raw index of rendered char i. Contiguous raw slice from the
+      // first to last rendered char includes any interstitial markers
+      // (e.g. the opening * between "one " and "asterisk").
+      const rawStart = map[hit.start];
+      const rawEnd = map[hit.end - 1] + 1;
+      return { ok: true, start: rawStart, end: rawEnd };
+    };
+  
+    // If a rendered-map hit left an unclosed markdown span (opener inside
+    // [start, end) with no matching closer in-range), extend `end` to the
+    // closer after the range — or extend `start` back to an opener before
+    // the range when the closer is inside. Prevents stray `*` / `_` in the
+    // saved source when a selection crosses a marker boundary.
+    const expandOrphanMarkers = (source, start, end) => {
+      let s = start;
+      let e = end;
+      const singles = ['*', '_', '~', '`'];
+  
+      for (let m = 0; m < singles.length; m++) {
+        const ch = singles[m];
+  
+        // Toggle-count single markers in [s, e), skipping doubled forms
+        // (** / __) so bold isn't mistaken for two italics.
+        let open = false;
+        for (let i = s; i < e; i++) {
+          if (source[i] !== ch) continue;
+          if ((ch === '*' || ch === '_') && source[i + 1] === ch) { i++; continue; }
+          open = !open;
+        }
+  
+        if (!open) continue;
+  
+        // Unclosed in-range: prefer extending forward to a closer.
+        let closer = -1;
+        for (let j = e; j < source.length && j < e + 400; j++) {
+          if (source[j] !== ch) continue;
+          if ((ch === '*' || ch === '_') && source[j + 1] === ch) { j++; continue; }
+          if (source.slice(e, j).indexOf('\n\n') !== -1) break;
+          closer = j;
+          break;
+        }
+        if (closer !== -1) {
+          e = closer + 1;
+          continue;
+        }
+  
+        // Otherwise extend backward to an opener before s.
+        let opener = -1;
+        for (let j = s - 1; j >= 0 && j > s - 400; j--) {
+          if (source[j] !== ch) continue;
+          if ((ch === '*' || ch === '_') && j > 0 && source[j - 1] === ch) { j--; continue; }
+          if (source.slice(j + 1, s).indexOf('\n\n') !== -1) break;
+          opener = j;
+          break;
+        }
+        if (opener !== -1) s = opener;
+      }
+  
+      // Also absorb a doubled-marker pair that the selection cut through
+      // (**bold** / __bold__).
+      for (const ch of ['*', '_']) {
+        const dbl = ch + ch;
+        if (s >= 2 && source.slice(s - 2, s) === dbl) {
+          const closer = source.indexOf(dbl, e);
+          if (closer !== -1 && closer < e + 400 && source.slice(e, closer).indexOf('\n\n') === -1) {
+            s = s - 2;
+            e = closer + 2;
+          }
+        } else if (e + 1 < source.length && source.slice(e, e + 2) === dbl) {
+          const opener = source.lastIndexOf(dbl, s - 1);
+          if (opener !== -1 && opener > s - 400 && source.slice(opener + 2, s).indexOf('\n\n') === -1) {
+            s = opener;
+            e = e + 2;
+          }
+        }
+      }
+  
+      return { start: s, end: e };
+    };
+  
+    // Find `search` in `source` and require it to be unique. Returns
+    //   { ok:true,  value, offset, end, mode: 'exact'|'rendered' }
+    // or
+    //   { ok:false, err: 'not_found' | 'ambiguous' | 'empty', count? }
+    const spliceIntoSource = (source, search, replacement) => {
+      if (typeof source !== 'string' || typeof search !== 'string') {
+        return { ok: false, err: 'empty' };
+      }
+      if (!search.length) return { ok: false, err: 'empty' };
+  
+      const exact = findUniqueSubstring(source, search);
+      if (exact.ok) {
+        return {
+          ok: true,
+          mode: 'exact',
+          offset: exact.start,
+          end: exact.end,
+          value: source.slice(0, exact.start) + (replacement || '') + source.slice(exact.end),
+        };
+      }
+      if (exact.err === 'ambiguous') return exact;
+  
+      // Fallback: rendered-map match (and a \n\n→\n normalized variant of
+      // the search, since message-body innerText sometimes doubles newlines
+      // between <p> blocks while the textarea source keeps a single \n).
+      const attempts = [search];
+      const collapsed = search.replace(/\n\n+/g, '\n');
+      if (collapsed !== search) attempts.push(collapsed);
+  
+      for (let a = 0; a < attempts.length; a++) {
+        const mapped = findViaRenderedMap(source, attempts[a]);
+        if (mapped.ok) {
+          const expanded = expandOrphanMarkers(source, mapped.start, mapped.end);
+          return {
+            ok: true,
+            mode: 'rendered',
+            offset: expanded.start,
+            end: expanded.end,
+            value: source.slice(0, expanded.start) + (replacement || '') + source.slice(expanded.end),
+          };
+        }
+        if (mapped.err === 'ambiguous') return mapped;
+      }
+      return { ok: false, err: 'not_found' };
+    };
+  
+    return {
+      findUniqueSubstring,
+      buildRenderedMap,
+      findViaRenderedMap,
+      expandOrphanMarkers,
+      spliceIntoSource,
+    };
+  }
+
+  const {
+    spliceIntoSource,
+    findUniqueSubstring,
+    buildRenderedMap,
+    findViaRenderedMap,
+    expandOrphanMarkers,
+  } = createSpliceApi();
+  // --- splice-helpers:end ---
 
   // System prompt ported verbatim from Beeopo/Marinara-Rewrite's
   // extension.js (REWRITE_SYS, lines 84-96).
@@ -288,11 +525,13 @@
     popupSize: null,
     isLoading: false,
     lastResult: '',
+    rewriteGeneration: 0, // bumped on new selection / cancel / route change / new rewrite
     ledger: null,         // active ledger: { key, profileId, instruction?, orig, slices:[...], createdAt }
     ledgerXhr: null,      // GM_xmlhttpRequest handle for in-flight slice call
     ledgerBusy: false,    // true while a slice is in flight
     applyBusy: false,     // true while Apply is wiring up the edit panel
     applyEditBtn: null,   // Edit button clicked by the latest Apply (for Cancel)
+    applyTextarea: null,  // textarea opened by the latest Apply (scoped dismiss/scroll)
     bodyObserver: null,
     urlPollTimer: null,
   };
@@ -313,22 +552,49 @@
     };
   };
 
-  const waitForElement = (selector, timeoutMs = 5000) =>
+  // Wait for a matching element. Options:
+  //   root           — query root (default document)
+  //   rejectExisting — Set of nodes to ignore (prefer a newly mounted match)
+  // Timeout always fires via setTimeout even if the DOM goes quiet.
+  const waitForElement = (selector, timeoutMs = 5000, opts = {}) =>
     new Promise((resolve) => {
-      const found = document.querySelector(selector);
-      if (found) return resolve(found);
-      const start = Date.now();
-      const observer = new MutationObserver(() => {
-        const el = document.querySelector(selector);
-        if (el) {
-          observer.disconnect();
-          resolve(el);
-        } else if (Date.now() - start > timeoutMs) {
-          observer.disconnect();
-          resolve(null);
+      const root = opts.root || document;
+      const rejectExisting = opts.rejectExisting || null;
+      const queryRoot = root.querySelectorAll ? root : document;
+
+      const match = () => {
+        const list = Array.from(queryRoot.querySelectorAll(selector));
+        if (rejectExisting && rejectExisting.size) {
+          return list.find((el) => !rejectExisting.has(el)) || null;
         }
+        return list[0] || null;
+      };
+
+      const found = match();
+      if (found) return resolve(found);
+
+      let settled = false;
+      const finish = (el) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        observer.disconnect();
+        resolve(el);
+      };
+
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      const observer = new MutationObserver(() => {
+        const el = match();
+        if (el) finish(el);
       });
-      observer.observe(document.body, { childList: true, subtree: true, attributes: true });
+      const observeTarget = root === document || root === document.documentElement
+        ? document.body
+        : (root.nodeType === 1 ? root : document.body);
+      observer.observe(observeTarget || document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+      });
     });
 
   // ---------------------------------------------------------------------
@@ -659,248 +925,44 @@
   // edit button.
   const findMessageContext = (anchorEl) => {
     if (!anchorEl || !anchorEl.closest) return null;
-    if (anchorEl.closest(SELECTORS.userTextarea)) return null;
+    // Composer / non-message textareas must never open the rewrite popup.
+    if (
+      anchorEl.closest(SELECTORS.chatComposerTextarea) ||
+      anchorEl.closest(SELECTORS.chatComposer) ||
+      anchorEl.closest(SELECTORS.userTextarea)
+    ) {
+      return null;
+    }
     const sel = window.getSelection && window.getSelection();
     if (sel && sel.rangeCount) {
       const li = findMessageContainerForRange(sel.getRangeAt(0));
       if (li) return li;
     }
-    // Fallback: walk up from the anchor the same way the old skeleton did.
+    // Restricted fallback: only a real messageDisplayWrapper LI with an
+    // Edit button. Do NOT walk up to any ancestor that merely contains an
+    // Edit elsewhere (that path bound the whole chat layout from composer
+    // selections).
     let el = anchorEl;
     while (el && el !== document.body) {
-      if (el.matches && el.matches(SELECTORS.messageControls)) return el;
-      if (el.querySelector && el.querySelector(SELECTORS.editButton)) return el;
+      if (
+        el.tagName === 'LI' &&
+        typeof el.className === 'string' &&
+        el.className.indexOf('messageDisplayWrapper') !== -1 &&
+        typeof el.querySelector === 'function' &&
+        el.querySelector(SELECTORS.editButton)
+      ) {
+        return el;
+      }
       el = el.parentElement;
     }
     return null;
   };
 
   // ---------------------------------------------------------------------
-  // Splice helpers (Step 5 — source-of-truth splice via textarea.value)
+  // Splice helpers defined above (createSpliceApi); sleep / React write below
   // ---------------------------------------------------------------------
 
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
-
-  // Find `search` in `source` and require it to be unique. Returns
-  //   { ok:true,  value, offset, end, mode: 'exact'|'rendered' }
-  // or
-  //   { ok:false, err: 'not_found' | 'ambiguous' | 'empty', count? }
-  //
-  // Fast path: exact substring match in the raw textarea.value (works when
-  // the selection sits entirely inside or entirely outside a markdown
-  // span — the live v0.5.0 smoke test case).
-  //
-  // Fallback (v0.5.1): JanitorAI strips markdown markers on render
-  // (`*text*` → italic "text"), so a selection that crosses a marker
-  // boundary produces rendered text that is NOT a contiguous substring
-  // of the raw source. We strip common RP markers while building a
-  // rendered→raw index map, find `search` uniquely in the rendered view,
-  // map the hit back to a raw [start, end) range, and expand that range
-  // to absorb orphaned opener/closer markers so we don't leave a stray
-  // `*` in the saved source.
-  const spliceIntoSource = (source, search, replacement) => {
-    if (typeof source !== 'string' || typeof search !== 'string') {
-      return { ok: false, err: 'empty' };
-    }
-    if (!search.length) return { ok: false, err: 'empty' };
-
-    const exact = findUniqueSubstring(source, search);
-    if (exact.ok) {
-      return {
-        ok: true,
-        mode: 'exact',
-        offset: exact.start,
-        end: exact.end,
-        value: source.slice(0, exact.start) + (replacement || '') + source.slice(exact.end),
-      };
-    }
-    if (exact.err === 'ambiguous') return exact;
-
-    // Fallback: rendered-map match (and a \n\n→\n normalized variant of
-    // the search, since message-body innerText sometimes doubles newlines
-    // between <p> blocks while the textarea source keeps a single \n).
-    const attempts = [search];
-    const collapsed = search.replace(/\n\n+/g, '\n');
-    if (collapsed !== search) attempts.push(collapsed);
-
-    for (let a = 0; a < attempts.length; a++) {
-      const mapped = findViaRenderedMap(source, attempts[a]);
-      if (mapped.ok) {
-        const expanded = expandOrphanMarkers(source, mapped.start, mapped.end);
-        return {
-          ok: true,
-          mode: 'rendered',
-          offset: expanded.start,
-          end: expanded.end,
-          value: source.slice(0, expanded.start) + (replacement || '') + source.slice(expanded.end),
-        };
-      }
-      if (mapped.err === 'ambiguous') return mapped;
-    }
-    return { ok: false, err: 'not_found' };
-  };
-
-  const findUniqueSubstring = (haystack, needle) => {
-    const matches = [];
-    let i = 0;
-    while (i <= haystack.length - needle.length) {
-      const j = haystack.indexOf(needle, i);
-      if (j === -1) break;
-      matches.push(j);
-      i = j + needle.length;
-    }
-    if (matches.length === 0) return { ok: false, err: 'not_found' };
-    if (matches.length > 1) return { ok: false, err: 'ambiguous', count: matches.length };
-    return { ok: true, start: matches[0], end: matches[0] + needle.length };
-  };
-
-  // Strip common RP markdown markers from `raw` while recording, for each
-  // emitted rendered character, the raw index it came from. Markers handled:
-  // **bold**, __bold__, ~~strike~~, *italic*, _italic_, `code`.
-  // Doubled markers are tried before singles so `**` isn't eaten as two `*`.
-  // Unmatched openers are emitted as literal characters (same as most
-  // markdown renderers when a closer is missing).
-  const buildRenderedMap = (raw) => {
-    const map = [];
-    let rendered = '';
-    let i = 0;
-    const pairs = [
-      ['**', '**'],
-      ['__', '__'],
-      ['~~', '~~'],
-      ['*', '*'],
-      ['_', '_'],
-      ['`', '`'],
-    ];
-
-    const findCloser = (opener, closer, from) => {
-      let j = from;
-      while (j < raw.length) {
-        if (closer.length === 2) {
-          if (raw[j] === closer[0] && raw[j + 1] === closer[1]) return j;
-        } else if (raw[j] === closer[0]) {
-          // Don't treat the first half of a doubled marker as a single closer
-          // when a double form exists (e.g. '*' inside '**').
-          if (closer === '*' && raw[j + 1] === '*') { j += 2; continue; }
-          if (closer === '_' && raw[j + 1] === '_') { j += 2; continue; }
-          return j;
-        }
-        j++;
-      }
-      return -1;
-    };
-
-    while (i < raw.length) {
-      let matched = false;
-      for (let p = 0; p < pairs.length; p++) {
-        const opener = pairs[p][0];
-        const closer = pairs[p][1];
-        if (raw.startsWith(opener, i)) {
-          const contentStart = i + opener.length;
-          const closerAt = findCloser(opener, closer, contentStart);
-          if (closerAt !== -1 && closerAt > contentStart) {
-            // Emit content only; skip opener and closer in the rendered view.
-            for (let k = contentStart; k < closerAt; k++) {
-              map.push(k);
-              rendered += raw[k];
-            }
-            i = closerAt + closer.length;
-            matched = true;
-            break;
-          }
-        }
-      }
-      if (matched) continue;
-      map.push(i);
-      rendered += raw[i];
-      i++;
-    }
-    return { rendered, map };
-  };
-
-  const findViaRenderedMap = (source, search) => {
-    const { rendered, map } = buildRenderedMap(source);
-    const hit = findUniqueSubstring(rendered, search);
-    if (!hit.ok) return hit;
-    // map[i] = raw index of rendered char i. Contiguous raw slice from the
-    // first to last rendered char includes any interstitial markers
-    // (e.g. the opening * between "one " and "asterisk").
-    const rawStart = map[hit.start];
-    const rawEnd = map[hit.end - 1] + 1;
-    return { ok: true, start: rawStart, end: rawEnd };
-  };
-
-  // If a rendered-map hit left an unclosed markdown span (opener inside
-  // [start, end) with no matching closer in-range), extend `end` to the
-  // closer after the range — or extend `start` back to an opener before
-  // the range when the closer is inside. Prevents stray `*` / `_` in the
-  // saved source when a selection crosses a marker boundary.
-  const expandOrphanMarkers = (source, start, end) => {
-    let s = start;
-    let e = end;
-    const singles = ['*', '_', '~', '`'];
-
-    for (let m = 0; m < singles.length; m++) {
-      const ch = singles[m];
-
-      // Toggle-count single markers in [s, e), skipping doubled forms
-      // (** / __) so bold isn't mistaken for two italics.
-      let open = false;
-      for (let i = s; i < e; i++) {
-        if (source[i] !== ch) continue;
-        if ((ch === '*' || ch === '_') && source[i + 1] === ch) { i++; continue; }
-        open = !open;
-      }
-
-      if (!open) continue;
-
-      // Unclosed in-range: prefer extending forward to a closer.
-      let closer = -1;
-      for (let j = e; j < source.length && j < e + 400; j++) {
-        if (source[j] !== ch) continue;
-        if ((ch === '*' || ch === '_') && source[j + 1] === ch) { j++; continue; }
-        if (source.slice(e, j).indexOf('\n\n') !== -1) break;
-        closer = j;
-        break;
-      }
-      if (closer !== -1) {
-        e = closer + 1;
-        continue;
-      }
-
-      // Otherwise extend backward to an opener before s.
-      let opener = -1;
-      for (let j = s - 1; j >= 0 && j > s - 400; j--) {
-        if (source[j] !== ch) continue;
-        if ((ch === '*' || ch === '_') && j > 0 && source[j - 1] === ch) { j--; continue; }
-        if (source.slice(j + 1, s).indexOf('\n\n') !== -1) break;
-        opener = j;
-        break;
-      }
-      if (opener !== -1) s = opener;
-    }
-
-    // Also absorb a doubled-marker pair that the selection cut through
-    // (**bold** / __bold__).
-    for (const ch of ['*', '_']) {
-      const dbl = ch + ch;
-      if (s >= 2 && source.slice(s - 2, s) === dbl) {
-        const closer = source.indexOf(dbl, e);
-        if (closer !== -1 && closer < e + 400 && source.slice(e, closer).indexOf('\n\n') === -1) {
-          s = s - 2;
-          e = closer + 2;
-        }
-      } else if (e + 1 < source.length && source.slice(e, e + 2) === dbl) {
-        const opener = source.lastIndexOf(dbl, s - 1);
-        if (opener !== -1 && opener > s - 400 && source.slice(opener + 2, s).indexOf('\n\n') === -1) {
-          s = opener;
-          e = e + 2;
-        }
-      }
-    }
-
-    return { start: s, end: e };
-  };
 
   // Set a textarea's value via the native HTMLTextAreaElement prototype
   // setter and dispatch a bubbling input event so React picks the change
@@ -908,8 +970,11 @@
   // reverts on the next render. Verified live 10/10 in v0.4.0's rate-limit
   // test — staying with the same mechanism for v0.5.0.
   const setTextareaValueReactSafe = (textarea, value) => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
-    setter.call(textarea, value);
+    const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    if (!desc || typeof desc.set !== 'function') {
+      throw new Error('Native textarea value setter unavailable.');
+    }
+    desc.set.call(textarea, value);
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
   };
 
@@ -917,11 +982,31 @@
   // SPA awareness
   // ---------------------------------------------------------------------
 
+  const abortInFlightModelCall = () => {
+    if (state.ledgerXhr && typeof state.ledgerXhr.abort === 'function') {
+      try { state.ledgerXhr.abort(); } catch (_) { /* ignore */ }
+    }
+    state.ledgerXhr = null;
+  };
+
+  // Invalidate in-flight rewrites and (optionally) clear Apply review state.
+  // Callers that touch the popup should refresh Apply UI after this.
+  const bumpRewriteGeneration = (opts = {}) => {
+    state.rewriteGeneration += 1;
+    abortInFlightModelCall();
+    if (opts.clearApply !== false) {
+      state.applyEditBtn = null;
+      state.applyTextarea = null;
+      state.applyBusy = false;
+    }
+    return state.rewriteGeneration;
+  };
+
   const onRouteChange = () => {
     log('route change ->', state.currentUrl);
+    bumpRewriteGeneration();
     state.selection = null;
-    state.applyEditBtn = null;
-    state.applyBusy = false;
+    state.lastResult = '';
     if (state.popupEl) hidePopup();
     if (state.ledgerEl) hideLedgerView();
     state.ledger = null;
@@ -1258,25 +1343,31 @@
   };
 
   const runSingleRewrite = async (profileId, text, instruction = null) => {
+    const gen = bumpRewriteGeneration({ clearApply: false });
     setResult('');
     setLoading(true);
     setStatus('Rewriting…', 'loading');
     try {
       const lengthNote = computeLengthNote(text);
       const result = await callModel({ profileId, text, lengthNote, instruction });
+      if (gen !== state.rewriteGeneration) return; // superseded by newer selection/rewrite
       const cleaned = stripWrapQuotes(result.trim());
       setResult(cleaned);
       setStatus('', 'idle');
     } catch (err) {
+      if (gen !== state.rewriteGeneration) return;
       log('rewrite failed:', err);
       setStatus(err.message || String(err), 'error');
     } finally {
-      setLoading(false);
-      state.ledgerXhr = null;
+      if (gen === state.rewriteGeneration) {
+        setLoading(false);
+        state.ledgerXhr = null;
+      }
     }
   };
 
   const runLedgerRewrite = (profileId, text, instruction = null) => {
+    bumpRewriteGeneration({ clearApply: false });
     const key = ledgerKeyFor(text, instruction ? `custom:${instruction}` : profileId);
     let ledger = loadLedger(key);
     if (
@@ -1320,6 +1411,8 @@
     const total = state.ledger.slices.length;
     const profileId = state.ledger.profileId;
     const text = sl.text;
+    const gen = state.rewriteGeneration;
+    const ledgerRef = state.ledger;
     sl.status = 'running';
     saveLedger(state.ledger.key, state.ledger);
     renderLedgerView();
@@ -1337,7 +1430,8 @@
       instruction: state.ledger.instruction || null,
     })
       .then((raw) => {
-        if (!state.ledger || state.ledger.slices[i] !== sl) return; // ledger changed
+        if (gen !== state.rewriteGeneration) return;
+        if (!state.ledger || state.ledger !== ledgerRef || state.ledger.slices[i] !== sl) return;
         const cleaned = stripWrapQuotes(String(raw || '').trim());
         if (!cleaned) {
           sl.status = 'error';
@@ -1358,7 +1452,8 @@
         }
       })
       .catch((err) => {
-        if (!state.ledger || state.ledger.slices[i] !== sl) return;
+        if (gen !== state.rewriteGeneration) return;
+        if (!state.ledger || state.ledger !== ledgerRef || state.ledger.slices[i] !== sl) return;
         sl.status = 'error';
         saveLedger(state.ledger.key, state.ledger);
         state.ledgerXhr = null;
@@ -1412,13 +1507,11 @@
 
   const onLedgerCancel = () => {
     if (!state.ledger) return;
-    if (state.ledgerXhr && typeof state.ledgerXhr.abort === 'function') {
-      try { state.ledgerXhr.abort(); } catch (_) { /* ignore */ }
-    }
-    state.ledgerXhr = null;
+    bumpRewriteGeneration({ clearApply: false });
     // Mark any running slice back to pending so a resume can retry it.
     state.ledger.slices.forEach((sl) => { if (sl.status === 'running') sl.status = 'pending'; });
     saveLedger(state.ledger.key, state.ledger);
+    setLoading(false);
     setStatus('Ledger cancelled — progress saved. Click Rewrite to resume.', 'error');
     hideLedgerView();
   };
@@ -1492,7 +1585,7 @@
   };
 
   const scrollToActiveEditPanel = () => {
-    const ta = document.querySelector(SELECTORS.autoResizeTextarea);
+    const ta = state.applyTextarea || document.querySelector(SELECTORS.autoResizeTextarea);
     if (!ta) return;
     ta.scrollIntoView({ block: 'center', behavior: 'instant' });
   };
@@ -1501,14 +1594,18 @@
   // button (preferred — keeps the message untouched). Falls back to an
   // Escape keypress on the textarea.
   const dismissOpenEditPanel = () => {
-    const cancelBtn = document.querySelector(SELECTORS.cancelButton);
+    const ta = state.applyTextarea;
+    const scope = (ta && ta.closest && (ta.closest(SELECTORS.messageWrapper) || ta.parentElement)) || null;
+    const cancelBtn = scope
+      ? scope.querySelector(SELECTORS.cancelButton)
+      : document.querySelector(SELECTORS.cancelButton);
     if (cancelBtn) {
       try { cancelBtn.click(); return true; } catch (_) { /* ignore */ }
     }
-    const ta = document.querySelector(SELECTORS.autoResizeTextarea);
-    if (ta) {
+    const target = ta || document.querySelector(SELECTORS.autoResizeTextarea);
+    if (target) {
       try {
-        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         return true;
       } catch (_) { /* ignore */ }
     }
@@ -1518,6 +1615,7 @@
   const onDiscardSplice = () => {
     dismissOpenEditPanel();
     state.applyEditBtn = null;
+    state.applyTextarea = null;
     setApplySplicePreview('');
     setApplyStatus('Splice discarded.', 'ok');
     refreshReviewDiscardVisible();
@@ -1532,7 +1630,7 @@
     if (!state.selection || !state.selection.messageEl) return;
     if (!state.lastResult) return;
     if (!state.selection.text || !state.selection.text.length) return;
-    if (state.applyEditBtn) return; // a splice is already in flight
+    if (state.applyEditBtn) return; // a splice is already awaiting review
 
     state.applyBusy = true;
     refreshApplyEnabled();
@@ -1542,6 +1640,12 @@
     const replacement = state.lastResult;
     const messageEl = state.selection.messageEl;
     const selectedText = state.selection.text;
+    const preexistingTextareas = new Set(
+      Array.from(document.querySelectorAll(SELECTORS.autoResizeTextarea))
+    );
+    const preexistingSaves = new Set(
+      Array.from(document.querySelectorAll(SELECTORS.confirmButton))
+    );
 
     // 1) Find the Edit button on the BOUND message, not globally. If the
     //    message has scrolled out of view or the LI was unmounted by a
@@ -1569,7 +1673,19 @@
     }
     await sleep(600);
 
-    const ta = await waitForElement(SELECTORS.autoResizeTextarea, 5000);
+    // Prefer a newly mounted textarea inside the bound message; fall back
+    // to any newly mounted edit textarea in the document (edit UI may
+    // portal outside the LI).
+    let ta = await waitForElement(SELECTORS.autoResizeTextarea, 5000, {
+      root: messageEl,
+      rejectExisting: preexistingTextareas,
+    });
+    if (!ta) {
+      ta = await waitForElement(SELECTORS.autoResizeTextarea, 5000, {
+        root: document,
+        rejectExisting: preexistingTextareas,
+      });
+    }
     if (!ta) {
       setApplyStatus('Edit panel didn\'t appear within 5 seconds.', 'error');
       state.applyBusy = false;
@@ -1616,8 +1732,19 @@
     }
 
     // 4) Write the spliced source back, React-safe.
-    setTextareaValueReactSafe(ta, spl.value);
+    try {
+      setTextareaValueReactSafe(ta, spl.value);
+    } catch (err) {
+      setApplyStatus(
+        'Could not write into the edit panel: ' + (err && err.message ? err.message : String(err)),
+        'error'
+      );
+      state.applyBusy = false;
+      refreshApplyEnabled();
+      return;
+    }
     state.applyEditBtn = editBtn;
+    state.applyTextarea = ta;
     scrollToActiveEditPanel();
     setApplySplicePreview(spl.value);
     refreshReviewDiscardVisible();
@@ -1627,7 +1754,17 @@
       // textarea is still cancellable from the chat UI; this just adds
       // the Save click.
       setApplyStatus('Saving\u2026', 'loading');
-      const save = await waitForElement(SELECTORS.confirmButton, 5000);
+      const saveRoot = ta.closest(SELECTORS.messageWrapper) || messageEl || document;
+      let save = await waitForElement(SELECTORS.confirmButton, 5000, {
+        root: saveRoot,
+        rejectExisting: preexistingSaves,
+      });
+      if (!save) {
+        save = await waitForElement(SELECTORS.confirmButton, 5000, {
+          root: document,
+          rejectExisting: preexistingSaves,
+        });
+      }
       if (!save) {
         setApplyStatus('Save button didn\'t appear within 5 seconds. The splice is in place \u2014 click Save in chat to apply, or Esc to discard.', 'error');
         state.applyBusy = false;
@@ -1643,6 +1780,7 @@
         return;
       }
       state.applyEditBtn = null;
+      state.applyTextarea = null;
       setApplyStatus('Applied.', 'ok');
       hidePopup();
       state.applyBusy = false;
@@ -1899,19 +2037,33 @@
     }
   };
 
-  const showPopup = (selection) => {
+  const showPopup = (selection, selectionChanged = true) => {
     const popup = ensurePopup();
     const rect = selection.range.getBoundingClientRect();
+
+    // A new selection invalidates in-flight rewrites and any pending
+    // Apply review state so a stale result cannot be applied to the
+    // wrong message/span. Leave the chat-side edit panel alone — the
+    // user may still want to Save/Cancel it manually.
+    if (selectionChanged) {
+      bumpRewriteGeneration();
+      if (state.ledger) {
+        state.ledger.slices.forEach((sl) => {
+          if (sl.status === 'running') sl.status = 'pending';
+        });
+        try { saveLedger(state.ledger.key, state.ledger); } catch (_) { /* ignore */ }
+        state.ledger = null;
+      }
+      if (state.ledgerEl) hideLedgerView();
+      setResult('');
+      setApplySplicePreview('');
+      setApplyStatus('', 'idle');
+      setStatus('', 'idle');
+      setLoading(false);
+    }
+
     popup.querySelector(`.${SCRIPT_ID}-selection-preview`).value = selection.text;
     popup.querySelector(`.${SCRIPT_ID}-selection-preview`).dataset.empty = selection.text ? 'false' : 'true';
-    // A new selection invalidates any in-flight splice.
-    if (state.applyEditBtn) {
-      // Best-effort: leave the chat-side edit panel alone (the user
-      // opened it; they may still want to keep it). Our local state
-      // resets so the next Apply is a fresh attempt, but the splice-in-
-      // -place stays — closing the open edit panel is the user's call.
-      refreshReviewDiscardVisible();
-    }
     popup.style.visibility = 'hidden';
     popup.style.display = 'flex';
     popup.dataset.visible = 'true';
@@ -1923,6 +2075,7 @@
     popup.style.visibility = '';
     refreshRewriteEnabled();
     refreshApplyEnabled();
+    refreshReviewDiscardVisible();
   };
 
   const hidePopup = () => {
@@ -2810,8 +2963,12 @@
     const messageEl = findMessageContext(anchorEl);
     if (!messageEl) return hidePopup();
 
-    state.selection = { text, range, anchorEl, messageEl };
-    showPopup(state.selection);
+    const next = { text, range, anchorEl, messageEl };
+    const prev = state.selection;
+    const selectionChanged =
+      !prev || prev.text !== next.text || prev.messageEl !== next.messageEl;
+    state.selection = next;
+    showPopup(next, selectionChanged);
   };
 
   const handleSelection = debounce(evaluateSelection, 150);
@@ -3654,7 +3811,7 @@
     state.currentProfileId = loadLastProfile();
     initSpaAwareness();
     initSelectionListener();
-    log('v0.6.0 loaded on', state.currentUrl);
+    log('v0.6.1 loaded on', state.currentUrl);
   };
 
   boot();

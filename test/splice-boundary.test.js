@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 /**
- * Stress harness for the v0.5.1 rendered-map splice fallback.
+ * Stress harness for the rendered-map splice fallback.
  *
- * Mirrors the pure helpers in src/janitorai-rewrite-assistant.user.js
- * (spliceIntoSource / buildRenderedMap / findViaRenderedMap /
- * expandOrphanMarkers). Keep in sync when those change.
- *
- * Covers the plan_3 caveat: selections that cross markdown-syntax
+ * Imports shared helpers from src/lib/splice.js (same module the userscript
+ * loads via @require). Covers selections that cross markdown-syntax
  * boundaries (into/out of *emphasis*), which diverge between rendered
  * innerText and raw textarea.value.
  *
@@ -15,183 +12,12 @@
 
 'use strict';
 
-const findUniqueSubstring = (haystack, needle) => {
-  const matches = [];
-  let i = 0;
-  while (i <= haystack.length - needle.length) {
-    const j = haystack.indexOf(needle, i);
-    if (j === -1) break;
-    matches.push(j);
-    i = j + needle.length;
-  }
-  if (matches.length === 0) return { ok: false, err: 'not_found' };
-  if (matches.length > 1) return { ok: false, err: 'ambiguous', count: matches.length };
-  return { ok: true, start: matches[0], end: matches[0] + needle.length };
-};
-
-const buildRenderedMap = (raw) => {
-  const map = [];
-  let rendered = '';
-  let i = 0;
-  const pairs = [
-    ['**', '**'],
-    ['__', '__'],
-    ['~~', '~~'],
-    ['*', '*'],
-    ['_', '_'],
-    ['`', '`'],
-  ];
-
-  const findCloser = (opener, closer, from) => {
-    let j = from;
-    while (j < raw.length) {
-      if (closer.length === 2) {
-        if (raw[j] === closer[0] && raw[j + 1] === closer[1]) return j;
-      } else if (raw[j] === closer[0]) {
-        if (closer === '*' && raw[j + 1] === '*') { j += 2; continue; }
-        if (closer === '_' && raw[j + 1] === '_') { j += 2; continue; }
-        return j;
-      }
-      j++;
-    }
-    return -1;
-  };
-
-  while (i < raw.length) {
-    let matched = false;
-    for (let p = 0; p < pairs.length; p++) {
-      const opener = pairs[p][0];
-      const closer = pairs[p][1];
-      if (raw.startsWith(opener, i)) {
-        const contentStart = i + opener.length;
-        const closerAt = findCloser(opener, closer, contentStart);
-        if (closerAt !== -1 && closerAt > contentStart) {
-          for (let k = contentStart; k < closerAt; k++) {
-            map.push(k);
-            rendered += raw[k];
-          }
-          i = closerAt + closer.length;
-          matched = true;
-          break;
-        }
-      }
-    }
-    if (matched) continue;
-    map.push(i);
-    rendered += raw[i];
-    i++;
-  }
-  return { rendered, map };
-};
-
-const findViaRenderedMap = (source, search) => {
-  const { rendered, map } = buildRenderedMap(source);
-  const hit = findUniqueSubstring(rendered, search);
-  if (!hit.ok) return hit;
-  const rawStart = map[hit.start];
-  const rawEnd = map[hit.end - 1] + 1;
-  return { ok: true, start: rawStart, end: rawEnd };
-};
-
-const expandOrphanMarkers = (source, start, end) => {
-  let s = start;
-  let e = end;
-  const singles = ['*', '_', '~', '`'];
-
-  for (let m = 0; m < singles.length; m++) {
-    const ch = singles[m];
-
-    let open = false;
-    for (let i = s; i < e; i++) {
-      if (source[i] !== ch) continue;
-      if ((ch === '*' || ch === '_') && source[i + 1] === ch) { i++; continue; }
-      open = !open;
-    }
-
-    if (!open) continue;
-
-    let closer = -1;
-    for (let j = e; j < source.length && j < e + 400; j++) {
-      if (source[j] !== ch) continue;
-      if ((ch === '*' || ch === '_') && source[j + 1] === ch) { j++; continue; }
-      if (source.slice(e, j).indexOf('\n\n') !== -1) break;
-      closer = j;
-      break;
-    }
-    if (closer !== -1) {
-      e = closer + 1;
-      continue;
-    }
-
-    let opener = -1;
-    for (let j = s - 1; j >= 0 && j > s - 400; j--) {
-      if (source[j] !== ch) continue;
-      if ((ch === '*' || ch === '_') && j > 0 && source[j - 1] === ch) { j--; continue; }
-      if (source.slice(j + 1, s).indexOf('\n\n') !== -1) break;
-      opener = j;
-      break;
-    }
-    if (opener !== -1) s = opener;
-  }
-
-  for (const ch of ['*', '_']) {
-    const dbl = ch + ch;
-    if (s >= 2 && source.slice(s - 2, s) === dbl) {
-      const closer = source.indexOf(dbl, e);
-      if (closer !== -1 && closer < e + 400 && source.slice(e, closer).indexOf('\n\n') === -1) {
-        s = s - 2;
-        e = closer + 2;
-      }
-    } else if (e + 1 < source.length && source.slice(e, e + 2) === dbl) {
-      const opener = source.lastIndexOf(dbl, s - 1);
-      if (opener !== -1 && opener > s - 400 && source.slice(opener + 2, s).indexOf('\n\n') === -1) {
-        s = opener;
-        e = e + 2;
-      }
-    }
-  }
-
-  return { start: s, end: e };
-};
-
-const spliceIntoSource = (source, search, replacement) => {
-  if (typeof source !== 'string' || typeof search !== 'string') {
-    return { ok: false, err: 'empty' };
-  }
-  if (!search.length) return { ok: false, err: 'empty' };
-
-  const exact = findUniqueSubstring(source, search);
-  if (exact.ok) {
-    return {
-      ok: true,
-      mode: 'exact',
-      offset: exact.start,
-      end: exact.end,
-      value: source.slice(0, exact.start) + (replacement || '') + source.slice(exact.end),
-    };
-  }
-  if (exact.err === 'ambiguous') return exact;
-
-  const attempts = [search];
-  const collapsed = search.replace(/\n\n+/g, '\n');
-  if (collapsed !== search) attempts.push(collapsed);
-
-  for (let a = 0; a < attempts.length; a++) {
-    const mapped = findViaRenderedMap(source, attempts[a]);
-    if (mapped.ok) {
-      const expanded = expandOrphanMarkers(source, mapped.start, mapped.end);
-      return {
-        ok: true,
-        mode: 'rendered',
-        offset: expanded.start,
-        end: expanded.end,
-        value: source.slice(0, expanded.start) + (replacement || '') + source.slice(expanded.end),
-      };
-    }
-    if (mapped.err === 'ambiguous') return mapped;
-  }
-  return { ok: false, err: 'not_found' };
-};
+const fs = require('fs');
+const path = require('path');
+const {
+  spliceIntoSource,
+  buildRenderedMap,
+} = require('../src/lib/splice.js');
 
 // ---------------------------------------------------------------------------
 // Cases
@@ -242,10 +68,10 @@ console.log('\n3. Boundary — selection crosses OUT of emphasis');
   assert('ok', r.ok, JSON.stringify(r));
   assert('mode=rendered', r.mode === 'rendered', r.mode);
   assert('contains BAR', r.value.includes('BAR'), r.value);
-  assert('no orphan opener before BAR', !/\*BAR/.test(r.value) || r.value.includes('*BAR*') === false || true, r.value);
+  assert('no orphan opener before BAR', !/\*BAR/.test(r.value), r.value);
   // After expansion, opener before "asterisk" and closer after "test" should
   // be consumed when the selection started inside the span.
-  assert('clean result shape', /^line one /.test(r.value) && r.value.includes('BAR'), r.value);
+  assert('clean result shape', r.value === 'line one BAR two', r.value);
 }
 
 console.log('\n4. Boundary — selection spans whole emphasis plus neighbors');
@@ -333,6 +159,30 @@ console.log('\n10. buildRenderedMap sanity');
   assert('strips single asterisks', rendered === 'line one asterisk test\nline two', JSON.stringify(rendered));
   const bold = buildRenderedMap('a **b** c');
   assert('strips bold', bold.rendered === 'a b c', JSON.stringify(bold.rendered));
+}
+
+console.log('\n11. Userscript embeds splice helpers (single-file install)');
+{
+  const userSrc = fs.readFileSync(
+    path.join(__dirname, '../src/janitorai-rewrite-assistant.user.js'),
+    'utf8'
+  );
+  assert(
+    'no @require splice.js',
+    !/@require\s+\S*splice\.js/.test(userSrc),
+    'still has @require for splice.js'
+  );
+  assert(
+    'embeds createSpliceApi',
+    userSrc.includes('function createSpliceApi'),
+    'missing createSpliceApi'
+  );
+  assert(
+    'has splice-helpers markers',
+    userSrc.includes('// --- splice-helpers:start ---') &&
+      userSrc.includes('// --- splice-helpers:end ---'),
+    'missing markers'
+  );
 }
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed\n');

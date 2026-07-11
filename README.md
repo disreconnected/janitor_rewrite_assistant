@@ -23,7 +23,7 @@ With Tampermonkey / Violentmonkey installed, opening a raw `.user.js` URL on Git
 
 This tool is **BYO model access**. It does not include, host, or proxy any LLM. API keys stay in your userscript storage via `GM_setValue` and are sent only to the URL you configure.
 
-## Features (v0.6.0)
+## Features (v0.6.1)
 
 - **13 built-in style profiles** (Expand, Compress, Inner Thoughts, Convert to Dialogue, and more)
 - **Custom prompt** (one-off instruction) with **Refine**, past-prompt history, and **Save as profile**
@@ -49,7 +49,6 @@ Please keep that attribution if you fork or redistribute.
 ## Known limitations
 
 - **Manual review is the recommended default.** Auto-apply can click Save for you, but a wrong splice (especially with markdown emphasis boundaries) is harder to undo once saved. Leave Auto-apply off unless you trust the result.
-- **Composer selection bug (open):** selecting text inside JanitorAI’s bottom message box (“Enter to send…”) can still open the rewrite popup. The exclusion selector still looks for an outdated placeholder (`Type a message`) and does not match the live composer. Prefer selecting text inside a **message bubble**, not the composer.
 - **JanitorAI Terms of Use** prohibit “automated systems, bots, or scripts to access the Platform without authorization.” Community UI-enhancement userscripts are widely used on the site; this note is for awareness, not legal advice. See [janitorai.com/term](https://janitorai.com/term).
 
 ## Development
@@ -57,6 +56,7 @@ Please keep that attribution if you fork or redistribute.
 ```text
 janitor_rewrite_assistant/
   src/janitorai-rewrite-assistant.user.js   # the userscript
+  src/lib/splice.js                         # splice helpers (canonical for Node tests)
   test/splice-boundary.test.js              # splice harness (no browser required)
   docs/recon-findings.md                    # DOM / Edit→Save recon notes
   LICENSE
@@ -69,6 +69,7 @@ Run the splice harness:
 node test/splice-boundary.test.js
 ```
 
+The userscript is a **single file** — paste `src/janitorai-rewrite-assistant.user.js` into Tampermonkey (or use the Install badge). Splice helpers are inlined; keep them in sync with `src/lib/splice.js` via `node scripts/inline-splice.js` when you change the algorithm.
 ## License
 
 [MIT](./LICENSE) — copyright disreconnected; portions derived from [Beeopo/Marinara-Rewrite](https://github.com/Beeopo/Marinara-Rewrite) (MIT, Copyright (c) 2026 Beeopo).
