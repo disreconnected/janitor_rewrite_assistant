@@ -2,7 +2,7 @@
 
 A Tampermonkey / Violentmonkey userscript that brings a highlight-to-rewrite workflow to [JanitorAI](https://janitorai.com/) chats.
 
-Select text in a bot message, ask **your own** OpenAI-compatible LLM endpoint to rewrite it, then apply the result back into the message through JanitorAI’s native Edit → Save flow.
+Select text in a bot message, ask **your own** LLM endpoint to rewrite it (OpenAI-compatible **or** native Anthropic Messages API), then apply the result back into the message through JanitorAI’s native Edit → Save flow.
 
 [![Install userscript](https://img.shields.io/badge/Install-userscript-2ea44f?style=for-the-badge&logo=tampermonkey&logoColor=white)](https://raw.githubusercontent.com/disreconnected/janitor_rewrite_assistant/main/src/janitorai-rewrite-assistant.user.js)
 
@@ -12,19 +12,22 @@ Select text in a bot message, ask **your own** OpenAI-compatible LLM endpoint to
 2. Click **Install userscript** above (or open the [raw `.user.js` file](https://raw.githubusercontent.com/disreconnected/janitor_rewrite_assistant/main/src/janitorai-rewrite-assistant.user.js)).
 3. Confirm the manager’s install prompt.
 4. Open any JanitorAI chat (`https://janitorai.com/chats/…`), highlight text in a message, and use the popup.
-5. Open **Settings** (⚙) and set your API URL + model name before rewriting.
+5. Open **Settings** (⚙), pick a **Provider**, and set URL / model / key before rewriting.
 
 With Tampermonkey / Violentmonkey installed, opening a raw `.user.js` URL on GitHub triggers the install UI automatically.
 
 ## Requirements
 
 - Tampermonkey or Violentmonkey
-- An **OpenAI-compatible** chat-completions endpoint (Ollama, LM Studio, OpenAI, OpenRouter, a local proxy, etc.)
+- **BYO model access** — one of:
+  - An **OpenAI-compatible** chat-completions endpoint (Ollama, LM Studio, OpenAI, OpenRouter, local proxy, …), **or**
+  - A native **Anthropic Messages API** endpoint (`https://api.anthropic.com/v1` or a compatible proxy) plus an Anthropic API key
 
-This tool is **BYO model access**. It does not include, host, or proxy any LLM. API keys stay in your userscript storage via `GM_setValue` and are sent only to the URL you configure.
+This tool does not include, host, or proxy any LLM. Keys stay in userscript storage via `GM_setValue` and are sent only to the URL you configure. See [docs/provider-integration.md](docs/provider-integration.md).
 
-## Features (v0.6.1)
+## Features (v0.7.1)
 
+- **OpenAI-compatible** and **native Anthropic** providers (configurable Anthropic base URL)
 - **13 built-in style profiles** (Expand, Compress, Inner Thoughts, Convert to Dialogue, and more)
 - **Custom prompt** (one-off instruction) with **Refine**, past-prompt history, and **Save as profile**
 - **New / Edit Style** profile editor; built-ins and customs share one list
@@ -49,27 +52,38 @@ Please keep that attribution if you fork or redistribute.
 ## Known limitations
 
 - **Manual review is the recommended default.** Auto-apply can click Save for you, but a wrong splice (especially with markdown emphasis boundaries) is harder to undo once saved. Leave Auto-apply off unless you trust the result.
+- **Anthropic `max_tokens`:** if a rewrite is truncated, raise **Max output tokens** in Settings (the result includes a truncation note when `stop_reason` is `max_tokens`).
 - **JanitorAI Terms of Use** prohibit “automated systems, bots, or scripts to access the Platform without authorization.” Community UI-enhancement userscripts are widely used on the site; this note is for awareness, not legal advice. See [janitorai.com/term](https://janitorai.com/term).
 
 ## Development
 
 ```text
 janitor_rewrite_assistant/
-  src/janitorai-rewrite-assistant.user.js   # the userscript
+  src/janitorai-rewrite-assistant.user.js   # the userscript (single-file install)
   src/lib/splice.js                         # splice helpers (canonical for Node tests)
-  test/splice-boundary.test.js              # splice harness (no browser required)
-  docs/recon-findings.md                    # DOM / Edit→Save recon notes
+  src/lib/providers.js                      # OpenAI + Anthropic adapters (canonical)
+  test/splice-boundary.test.js
+  test/provider-adapter.test.js
+  scripts/inline-splice.js
+  scripts/inline-providers.js
+  docs/recon-findings.md
+  docs/provider-integration.md
   LICENSE
   README.md
 ```
 
-Run the splice harness:
-
 ```bash
 node test/splice-boundary.test.js
+node test/provider-adapter.test.js
 ```
 
-The userscript is a **single file** — paste `src/janitorai-rewrite-assistant.user.js` into Tampermonkey (or use the Install badge). Splice helpers are inlined; keep them in sync with `src/lib/splice.js` via `node scripts/inline-splice.js` when you change the algorithm.
+After editing `src/lib/providers.js` or `src/lib/splice.js`, re-inline into the userscript:
+
+```bash
+node scripts/inline-providers.js
+node scripts/inline-splice.js
+```
+
 ## License
 
 [MIT](./LICENSE) — copyright disreconnected; portions derived from [Beeopo/Marinara-Rewrite](https://github.com/Beeopo/Marinara-Rewrite) (MIT, Copyright (c) 2026 Beeopo).

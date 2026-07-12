@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         JanitorAI Rewrite Assistant
 // @namespace    https://github.com/disreconnected/janitor_rewrite_assistant
-// @version      0.6.1
-// @description  Highlight text in a bot's message, ask a local LLM to rewrite it via an OpenAI-compatible endpoint, copy the result or apply it back into the message via Edit→Save. Includes custom prompts, editable profiles, and resizable Selection/Result panes.
+// @version      0.7.1
+// @description  Highlight text in a bot's message, rewrite it via an OpenAI-compatible or native Anthropic Messages endpoint, copy the result or apply it back via Edit→Save. Includes custom prompts, editable profiles, and resizable panes.
 // @author       disreconnected
 // @homepageURL  https://github.com/disreconnected/janitor_rewrite_assistant
 // @supportURL   https://github.com/disreconnected/janitor_rewrite_assistant/issues
@@ -15,11 +15,22 @@
 // @grant        GM_addStyle
 // @grant        GM_xmlhttpRequest
 // @connect      *
+// @connect      api.anthropic.com
+// @connect      api.minimax.io
 // @license      MIT
 // @noframes
 // ==/UserScript==
 
 /*
+ * v0.7.1 — Anthropic endpoint builder matches SDK (/v1/messages) so
+ *          MiniMax base https://api.minimax.io/anthropic works; send
+ *          Bearer + x-api-key for compatible hosts; clearer JSON errors.
+ *
+ * v0.7.0 — Native Anthropic Messages API support (configurable base URL)
+ *          alongside OpenAI-compatible endpoints. Provider adapters,
+ *          max output tokens, provider-aware Settings, unified
+ *          callProvider transport for rewrite + Refine.
+ *
  * v0.6.1 — Review fixes: real waitForElement timeout; rewrite generation
  *          guard so stale in-flight results cannot bind to a new
  *          selection; clear applyEditBtn on selection change; scope
@@ -454,6 +465,272 @@
   } = createSpliceApi();
   // --- splice-helpers:end ---
 
+  // Provider adapters — keep identical to src/lib/providers.js (Node tests import that file).
+  // Inlined so a single-file Tampermonkey paste works with no @require.
+  // --- provider-helpers:start ---
+  function createProviderApi() {
+    const PROVIDER_OPENAI = 'openai-compatible';
+    const PROVIDER_ANTHROPIC = 'anthropic';
+    const ANTHROPIC_VERSION = '2023-06-01';
+    const ANTHROPIC_DEFAULT_URL = 'https://api.anthropic.com/v1';
+    const DEFAULT_MAX_OUTPUT_TOKENS = 4096;
+  
+    const normalizeProvider = (raw) => {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (id === PROVIDER_ANTHROPIC || id === 'anthropic') return PROVIDER_ANTHROPIC;
+      return PROVIDER_OPENAI;
+    };
+  
+    const clampMaxOutputTokens = (value) => {
+      const n = Number(value);
+      if (!Number.isFinite(n)) return DEFAULT_MAX_OUTPUT_TOKENS;
+      return Math.max(256, Math.min(128000, Math.round(n)));
+    };
+  
+    const buildOpenAIEndpoint = (rawUrl) => {
+      const base = (rawUrl || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+      if (!base) return null;
+      return base + '/chat/completions';
+    };
+  
+    // Mirror the Anthropic SDK: {base}/v1/messages.
+    // Accepts bases like:
+    //   https://api.anthropic.com
+    //   https://api.anthropic.com/v1
+    //   https://api.minimax.io/anthropic   (MiniMax docs base_url)
+    //   https://api.minimax.io/anthropic/v1
+    //   …/messages or …/v1/messages (already complete)
+    const buildAnthropicEndpoint = (rawUrl) => {
+      let base = (rawUrl || '').trim().replace(/\/+$/, '');
+      if (!base) base = ANTHROPIC_DEFAULT_URL;
+      base = base.replace(/\/v1\/messages$/, '').replace(/\/messages$/, '');
+      if (!base) return null;
+      if (/\/v1$/i.test(base)) return base + '/messages';
+      return base + '/v1/messages';
+    };
+  
+    const buildEndpoint = (provider, rawUrl) => {
+      if (normalizeProvider(provider) === PROVIDER_ANTHROPIC) {
+        return buildAnthropicEndpoint(rawUrl);
+      }
+      return buildOpenAIEndpoint(rawUrl);
+    };
+  
+    const buildHeaders = (provider, apiKey) => {
+      const headers = { 'Content-Type': 'application/json' };
+      const key = typeof apiKey === 'string' ? apiKey.trim() : '';
+      if (normalizeProvider(provider) === PROVIDER_ANTHROPIC) {
+        // Official Anthropic uses x-api-key; some compatible hosts (e.g. MiniMax
+        // curl examples) expect Bearer. Send both when a key is present.
+        if (key) {
+          headers['x-api-key'] = key;
+          headers['Authorization'] = 'Bearer ' + key;
+        }
+        headers['anthropic-version'] = ANTHROPIC_VERSION;
+        return headers;
+      }
+      if (key) headers['Authorization'] = 'Bearer ' + key;
+      return headers;
+    };
+  
+    const buildRequestBody = ({
+      provider,
+      model,
+      system,
+      user,
+      temperature,
+      maxOutputTokens,
+    }) => {
+      const temp = typeof temperature === 'number' && Number.isFinite(temperature)
+        ? temperature
+        : 0.7;
+      if (normalizeProvider(provider) === PROVIDER_ANTHROPIC) {
+        return {
+          model,
+          system: system || '',
+          messages: [{ role: 'user', content: user || '' }],
+          temperature: temp,
+          max_tokens: clampMaxOutputTokens(maxOutputTokens),
+        };
+      }
+      return {
+        model,
+        messages: [
+          { role: 'system', content: system || '' },
+          { role: 'user', content: user || '' },
+        ],
+        temperature: temp,
+        stream: false,
+      };
+    };
+  
+    const extractAnthropicText = (json) => {
+      const blocks = json && Array.isArray(json.content) ? json.content : [];
+      const parts = [];
+      for (let i = 0; i < blocks.length; i++) {
+        const block = blocks[i];
+        if (block && block.type === 'text' && typeof block.text === 'string') {
+          parts.push(block.text);
+        }
+      }
+      return parts.join('');
+    };
+  
+    const parseOpenAIError = (json, httpStatus) => {
+      if (json && json.error) {
+        const err = json.error;
+        return err.message || err.type || JSON.stringify(err);
+      }
+      if (httpStatus && httpStatus >= 400) {
+        return `HTTP ${httpStatus} from endpoint.`;
+      }
+      return null;
+    };
+  
+    const parseAnthropicError = (json, httpStatus) => {
+      if (json && json.error) {
+        const err = json.error;
+        return err.message || err.type || JSON.stringify(err);
+      }
+      if (json && json.type === 'error' && json.error) {
+        const err = json.error;
+        return err.message || err.type || JSON.stringify(err);
+      }
+      if (httpStatus && httpStatus >= 400) {
+        return `HTTP ${httpStatus} from endpoint.`;
+      }
+      return null;
+    };
+  
+    /**
+     * @returns {{ ok: true, text: string, truncated?: boolean } | { ok: false, error: string }}
+     */
+    const parseResponse = (provider, json, httpStatus) => {
+      if (normalizeProvider(provider) === PROVIDER_ANTHROPIC) {
+        const errMsg = parseAnthropicError(json, httpStatus);
+        if (errMsg && (!json || !Array.isArray(json.content) || httpStatus >= 400)) {
+          // Prefer error when HTTP failed or no content array
+          if (httpStatus >= 400 || (json && (json.error || json.type === 'error'))) {
+            return { ok: false, error: errMsg };
+          }
+        }
+        if (httpStatus && httpStatus >= 400) {
+          return { ok: false, error: errMsg || `HTTP ${httpStatus} from endpoint.` };
+        }
+        if (json && (json.error || json.type === 'error')) {
+          return { ok: false, error: errMsg || 'Unknown Anthropic error.' };
+        }
+        const text = extractAnthropicText(json);
+        if (!String(text || '').trim()) {
+          return { ok: false, error: 'Empty response from model.' };
+        }
+        const truncated = json && json.stop_reason === 'max_tokens';
+        return truncated ? { ok: true, text, truncated: true } : { ok: true, text };
+      }
+  
+      const errMsg = parseOpenAIError(json, httpStatus);
+      if (httpStatus && httpStatus >= 400) {
+        return { ok: false, error: errMsg || `HTTP ${httpStatus} from endpoint.` };
+      }
+      if (json && json.error) {
+        return { ok: false, error: errMsg || 'Unknown API error.' };
+      }
+      const msg = json && json.choices && json.choices[0] && json.choices[0].message;
+      const text = msg && typeof msg.content === 'string' ? msg.content : '';
+      if (!String(text || '').trim()) {
+        return { ok: false, error: 'Empty response from model.' };
+      }
+      return { ok: true, text };
+    };
+  
+    /**
+     * @returns {string|null} error message if incomplete, else null
+     */
+    const validateConfig = (config) => {
+      const cfg = config || {};
+      const provider = normalizeProvider(cfg.apiProvider);
+      const apiUrl = typeof cfg.apiUrl === 'string' ? cfg.apiUrl.trim() : '';
+      const apiModel = typeof cfg.apiModel === 'string' ? cfg.apiModel.trim() : '';
+      const apiKey = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
+  
+      if (provider === PROVIDER_ANTHROPIC) {
+        // URL may be blank — defaults to api.anthropic.com/v1
+        if (!apiModel) return 'Set a model name in Settings first.';
+        if (!apiKey) return 'Anthropic requires an API key in Settings.';
+        if (!buildAnthropicEndpoint(apiUrl)) return 'Invalid API URL.';
+        return null;
+      }
+  
+      if (!apiUrl) return 'Set API URL and model name in Settings first.';
+      if (!apiModel) return 'Set API URL and model name in Settings first.';
+      if (!buildOpenAIEndpoint(apiUrl)) return 'Invalid API URL.';
+      return null;
+    };
+  
+    const isConfigComplete = (config) => validateConfig(config) === null;
+  
+    const getProviderMeta = (provider) => {
+      if (normalizeProvider(provider) === PROVIDER_ANTHROPIC) {
+        return {
+          id: PROVIDER_ANTHROPIC,
+          label: 'Anthropic (Messages API)',
+          urlPlaceholder: ANTHROPIC_DEFAULT_URL,
+          urlHint: 'Anthropic Messages API; blank → api.anthropic.com/v1. MiniMax: https://api.minimax.io/anthropic',
+          modelPlaceholder: 'claude-sonnet-4-20250514 or MiniMax-M3',
+          keyHint: 'required — sent as x-api-key and Bearer',
+          keyRequired: true,
+          showMaxTokens: true,
+        };
+      }
+      return {
+        id: PROVIDER_OPENAI,
+        label: 'OpenAI-compatible',
+        urlPlaceholder: 'http://127.0.0.1:11434/v1',
+        urlHint: 'OpenAI-compatible; bare host, /v1, or full /chat/completions URL all OK',
+        modelPlaceholder: 'llama3.1',
+        keyHint: 'leave blank if your endpoint doesn\'t require one',
+        keyRequired: false,
+        showMaxTokens: false,
+      };
+    };
+  
+    return {
+      PROVIDER_OPENAI,
+      PROVIDER_ANTHROPIC,
+      ANTHROPIC_VERSION,
+      ANTHROPIC_DEFAULT_URL,
+      DEFAULT_MAX_OUTPUT_TOKENS,
+      normalizeProvider,
+      clampMaxOutputTokens,
+      buildEndpoint,
+      buildOpenAIEndpoint,
+      buildAnthropicEndpoint,
+      buildHeaders,
+      buildRequestBody,
+      parseResponse,
+      validateConfig,
+      isConfigComplete,
+      getProviderMeta,
+    };
+  }
+
+  const {
+    PROVIDER_OPENAI,
+    PROVIDER_ANTHROPIC,
+    normalizeProvider,
+    clampMaxOutputTokens,
+    buildEndpoint,
+    buildHeaders,
+    buildRequestBody,
+    parseResponse,
+    validateConfig,
+    isConfigComplete,
+    getProviderMeta,
+    ANTHROPIC_DEFAULT_URL,
+    DEFAULT_MAX_OUTPUT_TOKENS,
+  } = createProviderApi();
+  // --- provider-helpers:end ---
+
   // System prompt ported verbatim from Beeopo/Marinara-Rewrite's
   // extension.js (REWRITE_SYS, lines 84-96).
   const SYSTEM_PROMPT =
@@ -493,10 +770,12 @@
   const cloneProfile = (profile) => ({ ...profile });
 
   const DEFAULT_CONFIG = Object.freeze({
+    apiProvider: 'openai-compatible', // 'openai-compatible' | 'anthropic'
     apiUrl: '',
     apiModel: '',
     apiKey: '',
     directTemp: 0.7,
+    maxOutputTokens: 4096, // required for Anthropic; unused by OpenAI-compat body
     lengthEnabled: false,
     lengthPct: 0,
     ctxTokens: 8192,
@@ -770,10 +1049,13 @@
       if (!raw) return { ...DEFAULT_CONFIG };
       const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
       const cfg = { ...DEFAULT_CONFIG, ...parsed };
-      // Sanitize new fields.
+      // Sanitize / migrate fields. Legacy configs without apiProvider stay
+      // on openai-compatible.
+      cfg.apiProvider = normalizeProvider(cfg.apiProvider);
       cfg.lengthEnabled = !!cfg.lengthEnabled;
       cfg.lengthPct = Number.isFinite(cfg.lengthPct) ? Math.max(-99, Math.min(1000, Math.round(cfg.lengthPct))) : 0;
       cfg.ctxTokens = Number.isFinite(cfg.ctxTokens) ? Math.max(1024, Math.min(1000000, Math.round(cfg.ctxTokens))) : 8192;
+      cfg.maxOutputTokens = clampMaxOutputTokens(cfg.maxOutputTokens);
       cfg.autoApply = !!cfg.autoApply;
       return cfg;
     } catch (err) {
@@ -1110,8 +1392,10 @@
     setStatus('Built-in profiles reset to defaults.', 'ok');
   };
 
-  const configIsComplete = () =>
-    !!(state.config.apiUrl && state.config.apiModel);
+  const configIsComplete = () => isConfigComplete(state.config);
+
+  const incompleteConfigMessage = () =>
+    validateConfig(state.config) || 'Open Settings (⚙) to configure the API.';
 
   // ---------------------------------------------------------------------
   // Status / result helpers
@@ -1145,14 +1429,8 @@
   };
 
   // ---------------------------------------------------------------------
-  // Model call
+  // Model call (provider-aware)
   // ---------------------------------------------------------------------
-
-  const buildEndpoint = (rawUrl) => {
-    const base = (rawUrl || '').trim().replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
-    if (!base) return null;
-    return base + '/chat/completions';
-  };
 
   // User prompt template. The single-rewrite path and the ledger-slice path
   // both go through this — the slice variant appends a "this is one section"
@@ -1170,34 +1448,35 @@
       `<rewrite_this>\n${text}\n</rewrite_this>`;
   };
 
-  const callModel = ({ profileId, text, lengthNote = '', contextNote = '', isSlice = false, instruction = null }) =>
+  /**
+   * Unified transport for rewrite + Refine. Branches on apiProvider via
+   * the inlined provider adapters. Resolves to the model text string.
+   * When Anthropic hits max_tokens, appends a truncation notice.
+   */
+  const callProvider = ({ systemPrompt, userContent, stashXhr = false, networkHint = '' }) =>
     new Promise((resolve, reject) => {
-      if (!configIsComplete()) {
-        reject(new Error('Configure the API URL and model name in settings first.'));
+      const cfgErr = validateConfig(state.config);
+      if (cfgErr) {
+        reject(new Error(cfgErr));
         return;
       }
-      const profile = instruction
-        ? { id: 'custom', label: 'Custom', instruction }
-        : getProfile(profileId);
-      const endpoint = buildEndpoint(state.config.apiUrl);
+      const provider = normalizeProvider(state.config.apiProvider);
+      const endpoint = buildEndpoint(provider, state.config.apiUrl);
       if (!endpoint) {
         reject(new Error('Invalid API URL.'));
         return;
       }
-      const headers = { 'Content-Type': 'application/json' };
-      if (state.config.apiKey) headers['Authorization'] = 'Bearer ' + state.config.apiKey;
-
-      const reqBody = {
+      const headers = buildHeaders(provider, state.config.apiKey);
+      const reqBody = buildRequestBody({
+        provider,
         model: state.config.apiModel,
-        messages: [
-          { role: 'system', content: SYSTEM_PROMPT },
-          { role: 'user', content: buildUserPrompt(profile, text, { lengthNote, contextNote, isSlice }) },
-        ],
+        system: systemPrompt,
+        user: userContent,
         temperature: typeof state.config.directTemp === 'number' ? state.config.directTemp : 0.7,
-        stream: false,
-      };
+        maxOutputTokens: state.config.maxOutputTokens,
+      });
 
-      log('POST', endpoint, 'model=', reqBody.model, 'temp=', reqBody.temperature, 'isSlice=', isSlice);
+      log('POST', provider, endpoint, 'model=', reqBody.model);
 
       const xhr = GM_xmlhttpRequest({
         method: 'POST',
@@ -1207,102 +1486,66 @@
         timeout: REQUEST_TIMEOUT_MS,
         onload: (response) => {
           try {
-            const j = JSON.parse(response.responseText);
-            if (j && j.error) {
-              reject(new Error(j.error.message || j.error.type || JSON.stringify(j.error)));
+            const raw = response.responseText || '';
+            let j;
+            try {
+              j = JSON.parse(raw);
+            } catch (parseErr) {
+              const snippet = raw.replace(/\s+/g, ' ').trim().slice(0, 160);
+              reject(new Error(
+                'Could not parse response JSON (HTTP ' + (response.status || '?') + ')' +
+                (snippet ? ': ' + snippet : ': ' + (parseErr && parseErr.message ? parseErr.message : String(parseErr))) +
+                '\nCheck API URL ends up as …/v1/messages (e.g. MiniMax base https://api.minimax.io/anthropic).'
+              ));
               return;
             }
-            if (!response.status || response.status >= 400) {
-              reject(new Error(`HTTP ${response.status} from endpoint.`));
+            const parsed = parseResponse(provider, j, response.status);
+            if (!parsed.ok) {
+              reject(new Error(parsed.error));
               return;
             }
-            const msg = j.choices && j.choices[0] && j.choices[0].message;
-            const result = msg && typeof msg.content === 'string' ? msg.content : '';
-            if (!result.trim()) {
-              reject(new Error('Empty response from model.'));
-              return;
+            let text = parsed.text;
+            if (parsed.truncated) {
+              text += '\n\n[Note: output was truncated by max_tokens — raise Max output tokens in Settings and retry.]';
             }
-            resolve(result);
+            resolve(text);
           } catch (err) {
-            reject(new Error('Could not parse response JSON: ' + err.message));
+            reject(new Error(err.message || String(err)));
           }
         },
         onerror: (err) => {
           reject(new Error(
             'Network error reaching endpoint' +
             (err && (err.error || err.details) ? ': ' + (err.error || err.details) : '.') +
-            '\nIf using Ollama, set OLLAMA_ORIGINS=* and restart it.'
+            (networkHint || '')
           ));
         },
         ontimeout: () => {
           reject(new Error(`Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s.`));
         },
       });
-      // Stash for the ledger path's Cancel button.
-      state.ledgerXhr = xhr;
+      if (stashXhr) state.ledgerXhr = xhr;
     });
+
+  const callModel = ({ profileId, text, lengthNote = '', contextNote = '', isSlice = false, instruction = null }) => {
+    const profile = instruction
+      ? { id: 'custom', label: 'Custom', instruction }
+      : getProfile(profileId);
+    const userContent = buildUserPrompt(profile, text, { lengthNote, contextNote, isSlice });
+    const ollamaHint = normalizeProvider(state.config.apiProvider) === PROVIDER_OPENAI
+      ? '\nIf using Ollama, set OLLAMA_ORIGINS=* and restart it.'
+      : '';
+    return callProvider({
+      systemPrompt: SYSTEM_PROMPT,
+      userContent,
+      stashXhr: true,
+      networkHint: ollamaHint,
+    });
+  };
 
   // Generic chat completion for Refine / non-rewrite helpers.
   const callInference = (systemPrompt, userContent) =>
-    new Promise((resolve, reject) => {
-      if (!configIsComplete()) {
-        reject(new Error('Configure the API URL and model name in settings first.'));
-        return;
-      }
-      const endpoint = buildEndpoint(state.config.apiUrl);
-      if (!endpoint) {
-        reject(new Error('Invalid API URL.'));
-        return;
-      }
-      const headers = { 'Content-Type': 'application/json' };
-      if (state.config.apiKey) headers['Authorization'] = 'Bearer ' + state.config.apiKey;
-      GM_xmlhttpRequest({
-        method: 'POST',
-        url: endpoint,
-        headers,
-        data: JSON.stringify({
-          model: state.config.apiModel,
-          messages: [
-            { role: 'system', content: systemPrompt },
-            { role: 'user', content: userContent },
-          ],
-          temperature: typeof state.config.directTemp === 'number' ? state.config.directTemp : 0.7,
-          stream: false,
-        }),
-        timeout: REQUEST_TIMEOUT_MS,
-        onload: (response) => {
-          try {
-            const j = JSON.parse(response.responseText);
-            if (j && j.error) {
-              reject(new Error(j.error.message || j.error.type || JSON.stringify(j.error)));
-              return;
-            }
-            if (!response.status || response.status >= 400) {
-              reject(new Error(`HTTP ${response.status} from endpoint.`));
-              return;
-            }
-            const msg = j.choices && j.choices[0] && j.choices[0].message;
-            const result = msg && typeof msg.content === 'string' ? msg.content : '';
-            if (!result.trim()) {
-              reject(new Error('Empty response from model.'));
-              return;
-            }
-            resolve(result);
-          } catch (err) {
-            reject(new Error('Could not parse response JSON: ' + err.message));
-          }
-        },
-        onerror: (err) => {
-          reject(new Error(
-            'Network error reaching endpoint' +
-            (err && (err.error || err.details) ? ': ' + (err.error || err.details) : '.')
-          ));
-        },
-        ontimeout: () => {
-          reject(new Error(`Request timed out after ${REQUEST_TIMEOUT_MS / 1000}s.`));
-        },
-      });
-    });
+    callProvider({ systemPrompt, userContent, stashXhr: true });
 
   // ---------------------------------------------------------------------
   // Action handlers
@@ -1312,7 +1555,7 @@
     if (state.isLoading) return;
     if (!state.selection || !state.selection.text) return;
     if (!configIsComplete()) {
-      setStatus('Set API URL and model name in Settings (cog icon) first.', 'error');
+      setStatus(incompleteConfigMessage(), 'error');
       return;
     }
     const text = state.selection.text;
@@ -1331,7 +1574,7 @@
       return;
     }
     if (!configIsComplete()) {
-      setStatus('Set API URL and model name in Settings (cog icon) first.', 'error');
+      setStatus(incompleteConfigMessage(), 'error');
       return;
     }
     const text = state.selection.text;
@@ -2031,7 +2274,7 @@
     const enabled = !state.isLoading && configIsComplete() && !!state.selection;
     rewrite.disabled = !enabled;
     if (!configIsComplete()) {
-      hint.textContent = 'Open Settings (⚙) to set API URL, model, key, temperature.';
+      hint.textContent = incompleteConfigMessage();
     } else {
       hint.textContent = '';
     }
@@ -2525,20 +2768,31 @@
         </div>
         <div class="${SCRIPT_ID}-settings-body">
           <label class="${SCRIPT_ID}-settings-row">
-            <span class="${SCRIPT_ID}-settings-label">API URL <span class="${SCRIPT_ID}-settings-hint">(OpenAI-compatible; bare host, /v1, or full /chat/completions URL all OK)</span></span>
-            <input type="text" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-apiurl" placeholder="http://127.0.0.1:11434/v1">
+            <span class="${SCRIPT_ID}-settings-label">Provider</span>
+            <select class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-provider">
+              <option value="${PROVIDER_OPENAI}">OpenAI-compatible</option>
+              <option value="${PROVIDER_ANTHROPIC}">Anthropic (Messages API)</option>
+            </select>
+          </label>
+          <label class="${SCRIPT_ID}-settings-row">
+            <span class="${SCRIPT_ID}-settings-label">API URL <span class="${SCRIPT_ID}-settings-hint ${SCRIPT_ID}-settings-url-hint"></span></span>
+            <input type="text" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-apiurl" placeholder="">
           </label>
           <label class="${SCRIPT_ID}-settings-row">
             <span class="${SCRIPT_ID}-settings-label">Model name</span>
-            <input type="text" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-apimodel" placeholder="llama3.1">
+            <input type="text" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-apimodel" placeholder="">
           </label>
           <label class="${SCRIPT_ID}-settings-row">
-            <span class="${SCRIPT_ID}-settings-label">API key <span class="${SCRIPT_ID}-settings-hint">(leave blank if your endpoint doesn't require one)</span></span>
-            <input type="password" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-apikey" placeholder="(optional)">
+            <span class="${SCRIPT_ID}-settings-label">API key <span class="${SCRIPT_ID}-settings-hint ${SCRIPT_ID}-settings-key-hint"></span></span>
+            <input type="password" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-apikey" placeholder="">
           </label>
           <label class="${SCRIPT_ID}-settings-row">
             <span class="${SCRIPT_ID}-settings-label">Temperature <span class="${SCRIPT_ID}-settings-hint">(0–2; default 0.7)</span></span>
             <input type="number" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-temp" min="0" max="2" step="0.1" value="0.7">
+          </label>
+          <label class="${SCRIPT_ID}-settings-row ${SCRIPT_ID}-settings-maxtokens-row">
+            <span class="${SCRIPT_ID}-settings-label">Max output tokens <span class="${SCRIPT_ID}-settings-hint">(required for Anthropic; raise if rewrites truncate)</span></span>
+            <input type="number" class="${SCRIPT_ID}-input ${SCRIPT_ID}-input-maxtokens" min="256" max="128000" step="1" value="4096">
           </label>
           <label class="${SCRIPT_ID}-settings-row">
             <span class="${SCRIPT_ID}-settings-label">Model context size <span class="${SCRIPT_ID}-settings-hint">(tokens; selections over ~1/6 of this are windowed into slices — Ledger Pattern — instead of truncated)</span></span>
@@ -2560,26 +2814,54 @@
     return modal;
   };
 
+  const syncSettingsProviderUi = (modal) => {
+    if (!modal) return;
+    const provider = normalizeProvider(
+      modal.querySelector(`.${SCRIPT_ID}-input-provider`).value
+    );
+    const meta = getProviderMeta(provider);
+    const urlInput = modal.querySelector(`.${SCRIPT_ID}-input-apiurl`);
+    const modelInput = modal.querySelector(`.${SCRIPT_ID}-input-apimodel`);
+    const keyInput = modal.querySelector(`.${SCRIPT_ID}-input-apikey`);
+    const urlHint = modal.querySelector(`.${SCRIPT_ID}-settings-url-hint`);
+    const keyHint = modal.querySelector(`.${SCRIPT_ID}-settings-key-hint`);
+    const maxRow = modal.querySelector(`.${SCRIPT_ID}-settings-maxtokens-row`);
+    if (urlHint) urlHint.textContent = '(' + meta.urlHint + ')';
+    if (keyHint) keyHint.textContent = '(' + meta.keyHint + ')';
+    if (urlInput) urlInput.placeholder = meta.urlPlaceholder;
+    if (modelInput) modelInput.placeholder = meta.modelPlaceholder;
+    if (keyInput) keyInput.placeholder = meta.keyRequired ? '(required)' : '(optional)';
+    if (maxRow) maxRow.style.display = meta.showMaxTokens ? '' : 'none';
+  };
+
   const wireSettingsModal = (modal) => {
     modal.querySelectorAll('[data-action="close"]').forEach((el) => {
       el.addEventListener('click', hideSettingsModal);
     });
     modal.querySelector(`.${SCRIPT_ID}-settings-save`).addEventListener('click', saveSettingsFromModal);
+    modal.querySelector(`.${SCRIPT_ID}-input-provider`).addEventListener('change', () => {
+      syncSettingsProviderUi(modal);
+    });
   };
 
   const showSettingsModal = () => {
     const modal = ensureSettingsModal();
+    const provider = normalizeProvider(state.config.apiProvider);
+    modal.querySelector(`.${SCRIPT_ID}-input-provider`).value = provider;
     modal.querySelector(`.${SCRIPT_ID}-input-apiurl`).value = state.config.apiUrl || '';
     modal.querySelector(`.${SCRIPT_ID}-input-apimodel`).value = state.config.apiModel || '';
     modal.querySelector(`.${SCRIPT_ID}-input-apikey`).value = state.config.apiKey || '';
     const tempInput = modal.querySelector(`.${SCRIPT_ID}-input-temp`);
     tempInput.value = String(typeof state.config.directTemp === 'number' ? state.config.directTemp : 0.7);
+    const maxInput = modal.querySelector(`.${SCRIPT_ID}-input-maxtokens`);
+    maxInput.value = String(clampMaxOutputTokens(state.config.maxOutputTokens));
     const ctxInput = modal.querySelector(`.${SCRIPT_ID}-input-ctx`);
     ctxInput.value = String(state.config.ctxTokens || 8192);
     modal.querySelector(`.${SCRIPT_ID}-input-autoapply`).checked = !!state.config.autoApply;
+    syncSettingsProviderUi(modal);
     modal.dataset.visible = 'true';
     modal.style.display = 'flex';
-    setTimeout(() => modal.querySelector(`.${SCRIPT_ID}-input-apiurl`).focus(), 0);
+    setTimeout(() => modal.querySelector(`.${SCRIPT_ID}-input-provider`).focus(), 0);
   };
 
   const hideSettingsModal = () => {
@@ -2590,6 +2872,9 @@
 
   const saveSettingsFromModal = () => {
     if (!state.modalEl) return;
+    const apiProvider = normalizeProvider(
+      state.modalEl.querySelector(`.${SCRIPT_ID}-input-provider`).value
+    );
     const apiUrl = state.modalEl.querySelector(`.${SCRIPT_ID}-input-apiurl`).value.trim();
     const apiModel = state.modalEl.querySelector(`.${SCRIPT_ID}-input-apimodel`).value.trim();
     const apiKey = state.modalEl.querySelector(`.${SCRIPT_ID}-input-apikey`).value.trim();
@@ -2597,12 +2882,24 @@
     let directTemp = parseFloat(tempRaw);
     if (!Number.isFinite(directTemp)) directTemp = 0.7;
     directTemp = Math.max(0, Math.min(2, directTemp));
+    const maxRaw = state.modalEl.querySelector(`.${SCRIPT_ID}-input-maxtokens`).value;
+    const maxOutputTokens = clampMaxOutputTokens(maxRaw);
     const ctxRaw = state.modalEl.querySelector(`.${SCRIPT_ID}-input-ctx`).value;
     let ctxTokens = parseInt(ctxRaw, 10);
     if (!Number.isFinite(ctxTokens)) ctxTokens = 8192;
     ctxTokens = Math.max(1024, Math.min(1000000, ctxTokens));
     const autoApply = !!state.modalEl.querySelector(`.${SCRIPT_ID}-input-autoapply`).checked;
-    state.config = { ...state.config, apiUrl, apiModel, apiKey, directTemp, ctxTokens, autoApply };
+    state.config = {
+      ...state.config,
+      apiProvider,
+      apiUrl,
+      apiModel,
+      apiKey,
+      directTemp,
+      maxOutputTokens,
+      ctxTokens,
+      autoApply,
+    };
     saveConfig(state.config);
     hideSettingsModal();
     refreshRewriteEnabled();
@@ -2788,7 +3085,7 @@
       return;
     }
     if (!configIsComplete()) {
-      status.textContent = 'Set API URL and model in Settings first.';
+      status.textContent = incompleteConfigMessage();
       return;
     }
     btn.disabled = true;
@@ -3665,6 +3962,10 @@
       font-family: inherit;
       font-size: 13px;
     }
+    select.${SCRIPT_ID}-input {
+      appearance: auto;
+      cursor: pointer;
+    }
     .${SCRIPT_ID}-input:focus { outline: 1px solid #c9226e; border-color: #c9226e; }
 
     .${SCRIPT_ID}-modal-info {
@@ -3811,7 +4112,7 @@
     state.currentProfileId = loadLastProfile();
     initSpaAwareness();
     initSelectionListener();
-    log('v0.6.1 loaded on', state.currentUrl);
+    log('v0.7.1 loaded on', state.currentUrl);
   };
 
   boot();
