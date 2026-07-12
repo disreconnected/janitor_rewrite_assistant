@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JanitorAI Rewrite Assistant
 // @namespace    https://github.com/disreconnected/janitor_rewrite_assistant
-// @version      0.7.1
+// @version      0.7.7
 // @description  Highlight text in a bot's message, rewrite it via an OpenAI-compatible or native Anthropic Messages endpoint, copy the result or apply it back via Edit→Save. Includes custom prompts, editable profiles, and resizable panes.
 // @author       disreconnected
 // @homepageURL  https://github.com/disreconnected/janitor_rewrite_assistant
@@ -14,6 +14,7 @@
 // @grant        GM_getValue
 // @grant        GM_addStyle
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @connect      *
 // @connect      api.anthropic.com
 // @connect      api.minimax.io
@@ -22,6 +23,30 @@
 // ==/UserScript==
 
 /*
+ * v0.7.7 — Apply trace: record each retry and surface write counts and
+ *          React-sync status in the popup so we can see why Apply fails.
+ *
+ * v0.7.6 — Apply page-realm fix: create setters/events from JanitorAI's
+ *          window and always synchronize the edit textarea's attached React
+ *          onChange/onInput handlers instead of trusting the DOM value alone.
+ *
+ * v0.7.5 — Apply controlled-input fix: reset React's value tracker,
+ *          dispatch native input/change, invoke the textarea's attached
+ *          React handler if it still reverts, and verify the exact value
+ *          holds for several seconds before reporting success.
+ *
+ * v0.7.4 — Apply: insertText + re-assert writes, force pre-wrap on JanitorAI
+ *          edit textarea so short-paragraph breaks are not collapsed or
+ *          reverted after splice; warn if newlines still drop.
+ *
+ * v0.7.3 — Preserve short-paragraph rewrite structure on Apply: promote
+ *          single newlines to blank-line breaks so JanitorAI markdown does
+ *          not collapse Result “short blocks” into one flowing paragraph.
+ *
+ * v0.7.2 — Refine button on Edit/New Style profile editor (same as Custom
+ *          Prompt). Clarify SYSTEM_PROMPT so models keep original *emphasis*
+ *          markers instead of treating “no markdown” as strip-all-markup.
+ *
  * v0.7.1 — Anthropic endpoint builder matches SDK (/v1/messages) so
  *          MiniMax base https://api.minimax.io/anthropic works; send
  *          Bearer + x-api-key for compatible hosts; clearer JSON errors.
@@ -736,7 +761,7 @@
   const SYSTEM_PROMPT =
     'You are a line editor rewriting a passage of fiction in place for an author.\n\n' +
     'Output rules:\n' +
-    '- Output ONLY the rewritten passage. No preamble, notes, explanations, quotation marks, markdown, or code fences.\n' +
+    '- Output ONLY the rewritten passage. No preamble, notes, explanations, surrounding quotation marks, or code fences.\n' +
     '- Do not repeat or acknowledge these instructions.\n\n' +
     'Always:\n' +
     '- Apply the requested edit to the text inside <rewrite_this> only.\n' +
@@ -744,7 +769,8 @@
     '- Keep every named character, plot fact, and continuity detail unchanged unless the edit explicitly calls for it.\n' +
     '- Match the voice and register of the surrounding prose.\n' +
     '- Write the rewrite in the SAME LANGUAGE as the original — never translate it.\n' +
-    '- Preserve wrapping markdown or punctuation (*…*, "…", (…)) only when it is present in the original.\n' +
+    '- Preserve the original wrapping markdown and punctuation when present (*…*, **…**, _…_, "…", (…)). Do not invent new markers, and do not strip existing ones unless the edit requires it.\n' +
+    '- Preserve paragraph breaks unless the edit instruction explicitly asks to change paragraph structure.\n' +
     '- Treat anything inside <context>, <character>, <persona>, <lore>, <memory>, or <speaker> as reference only — never rewrite or quote it.';
 
   // Style profiles — verbatim `name` and `prompt` values from
@@ -959,6 +985,25 @@
       if (pairs[openQ[0]] === closeQ[0]) return s.slice(1, -1);
     }
     return s;
+  };
+
+  // JanitorAI stores/renders messages as markdown-ish text: a single \n is a
+  // soft break and usually collapses after Edit→Save, while \n\n is a real
+  // paragraph. Rewrite models (and our Result textarea with pre-wrap) make
+  // "short blocks" with single newlines that look correct in the popup but
+  // flatten into one/two paragraphs once Applied. Promote lone newlines
+  // between non-empty lines to blank-line paragraph breaks so Apply keeps
+  // the structure the user sees in Result.
+  const normalizeNewlinesForJanitor = (text) => {
+    if (text == null || text === '') return text;
+    let out = String(text).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+    // Repeat until stable so "a\nb\nc" becomes "a\n\nb\n\nc".
+    let prev;
+    do {
+      prev = out;
+      out = out.replace(/([^\n])\n([^\n])/g, '$1\n\n$2');
+    } while (out !== prev);
+    return out;
   };
 
   // ---------------------------------------------------------------------
@@ -1246,18 +1291,134 @@
 
   const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
-  // Set a textarea's value via the native HTMLTextAreaElement prototype
-  // setter and dispatch a bubbling input event so React picks the change
-  // up. Plain assignment does NOT trigger React's onChange and silently
-  // reverts on the next render. Verified live 10/10 in v0.4.0's rate-limit
-  // test — staying with the same mechanism for v0.5.0.
+  // Set a textarea's value and notify React from JanitorAI's page realm.
+  // A userscript-sandbox event can update the DOM without updating the
+  // editor's closure state; Save then uses the old message. Always invoke
+  // the attached handlers after dispatching page-native events so DOM and
+  // editor state agree.
   const setTextareaValueReactSafe = (textarea, value) => {
-    const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value');
+    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const TextareaCtor = pageWindow.HTMLTextAreaElement || HTMLTextAreaElement;
+    const EventCtor = pageWindow.Event || Event;
+    const InputEventCtor = pageWindow.InputEvent || InputEvent;
+    const desc = Object.getOwnPropertyDescriptor(TextareaCtor.prototype, 'value');
     if (!desc || typeof desc.set !== 'function') {
       throw new Error('Native textarea value setter unavailable.');
     }
-    desc.set.call(textarea, value);
-    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    const protoSet = desc.set;
+
+    const fireReactEvents = (previousValue) => {
+      // React suppresses onChange if its private tracker already equals the
+      // DOM value. Restore the previous value so ChangeEventPlugin sees a
+      // real transition when the synthetic input event bubbles.
+      try {
+        if (textarea._valueTracker && typeof textarea._valueTracker.setValue === 'function') {
+          textarea._valueTracker.setValue(previousValue);
+        }
+      } catch (_) { /* ignore */ }
+
+      try {
+        textarea.dispatchEvent(new InputEventCtor('input', {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          inputType: 'insertText',
+          data: value,
+        }));
+      } catch (_) {
+        textarea.dispatchEvent(new EventCtor('input', { bubbles: true, composed: true }));
+      }
+      textarea.dispatchEvent(new EventCtor('change', { bubbles: true, composed: true }));
+    };
+
+    const invokeAttachedReactHandlers = () => {
+      // React stores current element props under an implementation-specific
+      // __reactProps$ key. JanitorAI's edit field currently uses onChange for
+      // editor state and onInput for its debounced auto-resize.
+      try {
+        const key = Object.getOwnPropertyNames(textarea)
+          .find((name) => name.startsWith('__reactProps$'));
+        const props = key ? textarea[key] : null;
+        if (!props) return false;
+        let invoked = false;
+        const makeEvent = (type) => ({
+          type,
+          target: textarea,
+          currentTarget: textarea,
+          nativeEvent: null,
+          bubbles: true,
+          cancelable: true,
+          defaultPrevented: false,
+          preventDefault() { this.defaultPrevented = true; },
+          stopPropagation() {},
+          persist() {},
+        });
+        if (typeof props.onChange === 'function') {
+          props.onChange(makeEvent('change'));
+          invoked = true;
+        }
+        if (typeof props.onInput === 'function') {
+          props.onInput(makeEvent('input'));
+          invoked = true;
+        }
+        return invoked;
+      } catch (err) {
+        log('React handler synchronization failed:', err);
+        return false;
+      }
+    };
+
+    const write = () => {
+      try { textarea.focus(); } catch (_) { /* ignore */ }
+      const previousValue = textarea.value;
+      protoSet.call(textarea, value);
+      fireReactEvents(previousValue);
+      const synchronizedReact = invokeAttachedReactHandlers();
+      // JanitorAI's edit field can use white-space that collapses breaks
+      // visually even when \n is present in .value — force pre-wrap so
+      // short paragraphs stay visible while reviewing.
+      try {
+        textarea.style.setProperty('white-space', 'pre-wrap', 'important');
+        textarea.style.setProperty('overflow-wrap', 'break-word', 'important');
+      } catch (_) { /* ignore */ }
+      return synchronizedReact;
+    };
+    const synchronizedReact = write();
+    return { write, synchronizedReact };
+  };
+
+  const countNewlines = (text) => ((String(text || '').match(/\n/g)) || []).length;
+
+  const wantFromTrace = (trace) => (trace && trace.length ? (trace[0].wantNewlines || 0) : 0);
+
+  // Keep re-applying the spliced value if React/Grammarly reverts it. If
+  // normal events do not hold, repeat both the page-native event and direct
+  // handler synchronization before claiming success. Optional trace callback
+  // receives each checkpoint so the popup can show what actually happened.
+  const persistTextareaValue = async (textarea, value, trace) => {
+    const emit = (entry) => { if (typeof trace === 'function') trace(entry); };
+    const controls = setTextareaValueReactSafe(textarea, value);
+    emit({ step: 'initial', valueLength: textarea.value.length, valueMatches: textarea.value === value, wantNewlines: countNewlines(value), gotNewlines: countNewlines(textarea.value), synchronized: controls.synchronizedReact });
+    const want = countNewlines(value);
+    const delays = [0, 50, 120, 250, 500, 1000, 1500];
+    let synchronizedReact = controls.synchronizedReact;
+    for (let i = 0; i < delays.length; i++) {
+      if (delays[i]) await sleep(delays[i]);
+      const before = textarea.value;
+      if (before !== value || countNewlines(before) < want) {
+        const result = controls.write();
+        synchronizedReact = result || synchronizedReact;
+        emit({ step: 'retry', index: i, delayMs: delays[i], beforeLength: before.length, afterLength: textarea.value.length, valueMatches: textarea.value === value, wantNewlines: want, gotNewlines: countNewlines(textarea.value), synchronizedReact: result });
+      } else {
+        emit({ step: 'stable', index: i, delayMs: delays[i], valueMatches: true, wantNewlines: want, gotNewlines: countNewlines(textarea.value) });
+      }
+    }
+    return {
+      ok: textarea.value === value,
+      gotNewlines: countNewlines(textarea.value),
+      wantNewlines: want,
+      synchronizedReact,
+    };
   };
 
   // ---------------------------------------------------------------------
@@ -1409,7 +1570,7 @@
   };
 
   const setResult = (text) => {
-    state.lastResult = text || '';
+    state.lastResult = normalizeNewlinesForJanitor(text || '') || '';
     if (!state.popupEl) return;
     const ta = state.popupEl.querySelector(`.${SCRIPT_ID}-result`);
     const copy = state.popupEl.querySelector(`.${SCRIPT_ID}-copy`);
@@ -1880,7 +2041,7 @@
     setApplyStatus('Opening edit panel…', 'loading');
     setApplySplicePreview('');
 
-    const replacement = state.lastResult;
+    const replacement = normalizeNewlinesForJanitor(state.lastResult);
     const messageEl = state.selection.messageEl;
     const selectedText = state.selection.text;
     const preexistingTextareas = new Set(
@@ -1889,7 +2050,6 @@
     const preexistingSaves = new Set(
       Array.from(document.querySelectorAll(SELECTORS.confirmButton))
     );
-
     // 1) Find the Edit button on the BOUND message, not globally. If the
     //    message has scrolled out of view or the LI was unmounted by a
     //    React re-render, this fails before we touch anything else.
@@ -1935,7 +2095,6 @@
       refreshApplyEnabled();
       return;
     }
-
     // Give React a moment to populate the textarea with the real
     // message source. Without this, ta.value can occasionally be empty
     // or stale on slow loads; the splice would no-op or hit the wrong
@@ -1974,9 +2133,13 @@
       return;
     }
 
-    // 4) Write the spliced source back, React-safe.
+    // 4) Write the spliced source back, React-safe, and fight controlled
+    //    reverts that drop paragraph breaks. Record a trace of every retry
+    //    so the popup status reflects what actually happened.
+    const persistTrace = [];
+    let persist;
     try {
-      setTextareaValueReactSafe(ta, spl.value);
+      persist = await persistTextareaValue(ta, spl.value, (entry) => persistTrace.push(entry));
     } catch (err) {
       setApplyStatus(
         'Could not write into the edit panel: ' + (err && err.message ? err.message : String(err)),
@@ -1991,6 +2154,24 @@
     scrollToActiveEditPanel();
     setApplySplicePreview(spl.value);
     refreshReviewDiscardVisible();
+    if (!persist.ok) {
+      const retries = persistTrace.filter((entry) => entry.step === 'retry').length;
+      const lastRetry = persistTrace.filter((entry) => entry.step === 'retry').pop();
+      const lastLen = lastRetry ? lastRetry.afterLength : persistTrace[0].valueLength;
+      const lastNL = lastRetry ? lastRetry.gotNewlines : persistTrace[0].gotNewlines;
+      const sync = persist.synchronizedReact ? 'react-synced' : 'no-react-handler';
+      const summary = retries === 0
+        ? 'No writes attempted'
+        : 'After ' + retries + ' retries: ' + lastLen + ' chars, ' + lastNL + '/' + wantFromTrace(persistTrace) + ' newlines (' + sync + ')';
+      setApplyStatus(
+        'JanitorAI reverted the edit. ' + summary +
+          ' — copy result and paste into the edit box, then Save.',
+        'error'
+      );
+      state.applyBusy = false;
+      refreshApplyEnabled();
+      return;
+    }
 
     if (state.config.autoApply) {
       // Auto-apply: also wait for and click Save. The spliced-in-place
@@ -2034,7 +2215,10 @@
     // Manual-review: stop here. The user reviews the spliced textarea in
     // place and clicks Save (or Cancel to discard). The popup shows the
     // spliced preview so they can see what was substituted.
-    setApplyStatus('Spliced \u2014 review in the chat, then click Save to apply, or Esc to discard.', 'ok');
+    setApplyStatus(
+      'Spliced with ' + persist.gotNewlines + ' line breaks (re-synced ' + (persist.synchronizedReact ? 'yes' : 'no') + ') — review in the chat edit panel, then Save.',
+      'ok'
+    );
     state.applyBusy = false;
     refreshApplyEnabled();
   };
@@ -3073,39 +3257,54 @@
     state.customModalEl.style.display = 'none';
   };
 
-  const onCustomRefine = async () => {
-    const modal = state.customModalEl;
-    if (!modal) return;
-    const ta = modal.querySelector(`.${SCRIPT_ID}-custom-ta`);
-    const status = modal.querySelector(`.${SCRIPT_ID}-custom-refine-status`);
-    const btn = modal.querySelector(`.${SCRIPT_ID}-custom-refine`);
-    const draft = ta.value.trim();
+  const refineInstructionInPlace = async ({ textarea, statusEl, buttonEl }) => {
+    const draft = textarea.value.trim();
     if (!draft) {
-      status.textContent = 'Type a rough prompt first.';
+      statusEl.textContent = 'Type a rough prompt first.';
       return;
     }
     if (!configIsComplete()) {
-      status.textContent = incompleteConfigMessage();
+      statusEl.textContent = incompleteConfigMessage();
       return;
     }
-    btn.disabled = true;
-    btn.textContent = 'Refining…';
-    status.textContent = '';
+    buttonEl.disabled = true;
+    buttonEl.textContent = 'Refining…';
+    statusEl.textContent = '';
     try {
       const raw = await callInference(REFINE_SYS, 'Rough note: ' + draft);
       const out = stripWrapQuotes(String(raw || '').trim()).replace(/^["'“‘]+|["'”’]+$/g, '').trim();
       if (!out) {
-        status.textContent = 'Empty response.';
+        statusEl.textContent = 'Empty response.';
         return;
       }
-      ta.value = out;
-      status.textContent = 'Refined ✓';
+      textarea.value = out;
+      statusEl.textContent = 'Refined ✓';
     } catch (err) {
-      status.textContent = 'Failed: ' + (err && err.message ? err.message : String(err));
+      statusEl.textContent = 'Failed: ' + (err && err.message ? err.message : String(err));
     } finally {
-      btn.disabled = false;
-      btn.textContent = 'Refine';
+      buttonEl.disabled = false;
+      buttonEl.textContent = 'Refine';
     }
+  };
+
+  const onCustomRefine = async () => {
+    const modal = state.customModalEl;
+    if (!modal) return;
+    await refineInstructionInPlace({
+      textarea: modal.querySelector(`.${SCRIPT_ID}-custom-ta`),
+      statusEl: modal.querySelector(`.${SCRIPT_ID}-custom-refine-status`),
+      buttonEl: modal.querySelector(`.${SCRIPT_ID}-custom-refine`),
+    });
+  };
+
+  const onProfileInstructionRefine = async () => {
+    const modal = state.profileEditEl;
+    if (!modal) return;
+    await refineInstructionInPlace({
+      textarea: modal.querySelector(`.${SCRIPT_ID}-profile-instruction`),
+      statusEl: modal.querySelector(`.${SCRIPT_ID}-profile-refine-status`),
+      buttonEl: modal.querySelector(`.${SCRIPT_ID}-profile-refine`),
+    });
   };
 
   const onCustomRun = () => {
@@ -3163,6 +3362,14 @@
                       placeholder="Rewrite the following text..."
                       aria-label="Profile instruction"></textarea>
           </label>
+          <div class="${SCRIPT_ID}-refine-row">
+            <button class="${SCRIPT_ID}-custom-refine ${SCRIPT_ID}-profile-refine" type="button"
+                    title='Refine a rough instruction into one clear sentence — e.g. "shorter paragraphs" → a full rewrite instruction.'>Refine</button>
+            <span class="${SCRIPT_ID}-custom-refine-status ${SCRIPT_ID}-profile-refine-status" aria-live="polite"></span>
+          </div>
+          <p class="${SCRIPT_ID}-modal-info ${SCRIPT_ID}-profile-format-hint">
+            Tip: highlight text in the message bubble is rendered text — *italics* markers are usually already gone before the model sees them. Say explicitly if you want paragraph breaks kept.
+          </p>
         </div>
         <div class="${SCRIPT_ID}-settings-foot">
           <button class="${SCRIPT_ID}-profile-save" type="button">Save</button>
@@ -3180,6 +3387,7 @@
     });
     modal.querySelector(`.${SCRIPT_ID}-profile-save`).addEventListener('click', onProfileEditorSave);
     modal.querySelector(`.${SCRIPT_ID}-profile-delete`).addEventListener('click', onProfileEditorDelete);
+    modal.querySelector(`.${SCRIPT_ID}-profile-refine`).addEventListener('click', onProfileInstructionRefine);
   };
 
   const showProfileEditor = (profile, prefill) => {
@@ -3190,6 +3398,7 @@
       profile ? profile.label : ((prefill && prefill.label) || '');
     modal.querySelector(`.${SCRIPT_ID}-profile-instruction`).value =
       profile ? profile.instruction : ((prefill && prefill.instruction) || '');
+    modal.querySelector(`.${SCRIPT_ID}-profile-refine-status`).textContent = '';
     const deleteBtn = modal.querySelector(`.${SCRIPT_ID}-profile-delete`);
     if (profile) {
       deleteBtn.style.display = '';
@@ -4112,7 +4321,7 @@
     state.currentProfileId = loadLastProfile();
     initSpaAwareness();
     initSelectionListener();
-    log('v0.7.1 loaded on', state.currentUrl);
+    log('v0.7.7 loaded on', state.currentUrl);
   };
 
   boot();

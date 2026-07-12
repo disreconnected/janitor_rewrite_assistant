@@ -25,7 +25,7 @@ With Tampermonkey / Violentmonkey installed, opening a raw `.user.js` URL on Git
 
 This tool does not include, host, or proxy any LLM. Keys stay in userscript storage via `GM_setValue` and are sent only to the URL you configure. See [docs/provider-integration.md](docs/provider-integration.md).
 
-## Features (v0.7.1)
+## Features (v0.7.7)
 
 - **OpenAI-compatible** and **native Anthropic** providers (configurable Anthropic base URL)
 - **13 built-in style profiles** (Expand, Compress, Inner Thoughts, Convert to Dialogue, and more)
@@ -33,8 +33,11 @@ This tool does not include, host, or proxy any LLM. Keys stay in userscript stor
 - **New / Edit Style** profile editor; built-ins and customs share one list
 - **Reset to defaults** for the original 13 profiles (customs kept)
 - **Length control** and the **Ledger Pattern** for oversized selections
-- **Apply to message** via Edit → Save (manual review by default; optional auto-apply in Settings)
+- **Apply to message** via Edit → Save (manual review by default; optional auto-apply in Settings), with a page-realm write + React-handler sync so short-paragraph rewrites survive JanitorAI’s controlled editor
 - Resizable popup, Selection pane, and Result pane, with persisted size/position
+
+> ### Apply to message — current known issue (v0.7.7)
+> Recent JanitorAI build changes can cause Apply to revert the edit panel even after the rewrite lands successfully (single `\n` line breaks or the full splice may be discarded by JanitorAI’s controlled-textarea re-render). v0.7.7 normalizes lone newlines to blank-line paragraph breaks, writes the value through the page-realm native setter, dispatches native `input`/`change` events with `composed: true`, and synchronously invokes the textarea’s attached React `onChange` / `onInput` handlers before reporting success. The Apply status line now reports the retry count, final character count, and whether React sync ran. If Apply still reverts, copy the result and paste into the edit box manually.
 
 ## Attribution
 
